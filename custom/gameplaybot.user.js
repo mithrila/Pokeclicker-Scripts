@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.1
+// @version       0.3.2
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -55,7 +55,7 @@
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
-    gymThreshold: 1.0,     // challenge a gym when clickAttack >= maxGymHP * this
+    gymThreshold: 1.0,     // caution: challenge a gym when teamHP * this fits in GYM_TIME damage
     doGyms: true,          // challenge gyms for badges (progression)
     doTravel: true,        // advance to the next region when able
     doQuests: true,        // prioritize gym/dungeon/token quests
@@ -71,7 +71,7 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
 
 const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'tickRate',        label: 'Decision interval (ms)',            type: 'number', min: 250,  max: 10000, step: 250 },
-    { key: 'gymThreshold',    label: 'Gym challenge threshold (× max gym HP)', type: 'number', min: 0.25, max: 3, step: 0.05 },
+    { key: 'gymThreshold',    label: 'Gym challenge caution (× gym team HP)', type: 'number', min: 0.25, max: 3, step: 0.05 },
     { key: 'doGyms',          label: 'Challenge gyms (progression)',      type: 'bool' },
     { key: 'doTravel',        label: 'Advance regions when ready',        type: 'bool' },
     { key: 'doQuests',        label: 'Follow quest line & active quests', type: 'bool' },
@@ -522,13 +522,39 @@ const GameplayBot = {
         return best;
     },
 
+    // Gyms are timed battles (GYM_TIME) like trainer fights, not one-shot
+    // contests: a gym counts as beatable when sustained autoclicker damage
+    // can outpace the team's total HP before the timer runs out. The old
+    // one-shot gate (attack >= Onix's 1399 HP) never fired early-game, so
+    // the tutorial's "Defeat Pewter Gym" step fell through to side quests.
+    // gymThreshold scales the estimate as a caution factor (1 = challenge
+    // whenever the estimate says winnable).
     isGymBeatable(gym) {
         try {
-            const list = gym.getPokemonList();
-            if (!list || !list.length) return true;
-            const maxHP = Math.max.apply(null, list.map((p) => p.maxHealth));
-            return this.c.clickAttack >= maxHP * (this.settings.gymThreshold || 1);
+            return this.canWinTimedBattle(gym.getPokemonList(), GameConstants.GYM_TIME || 30000, this.settings.gymThreshold || 1);
         } catch (e) {
+            this.logError(e, 'isGymBeatable');
+            return false;
+        }
+    },
+
+    // Shared time-aware winnability estimate: can the autoclicker deal the
+    // team's total HP within the battle's time limit? (20% safety margin.)
+    canWinTimedBattle(list, ms, caution) {
+        try {
+            if (!list || !list.length) return true;
+            let totalHP = 0;
+            for (const p of list) totalHP += (p.maxHealth || 0);
+            if (totalHP <= 0) return true;
+            const atk = Math.max(1, this.c.clickAttack || 0);
+            const ec = this.EC;
+            const mult = Math.max(1, (ec && ec.autoClickMultiplier) || 1);
+            const tps = Math.max(1, (ec && ec.ticksPerSecond) || 10);
+            const seconds = (ms || 60000) / 1000;
+            const capacity = atk * mult * tps * seconds * 0.8;
+            return totalHP * (caution || 1) <= capacity;
+        } catch (e) {
+            this.logError(e, 'canWinTimedBattle');
             return false;
         }
     },
@@ -691,28 +717,10 @@ const GameplayBot = {
         return null;
     },
 
-    // Time-aware winnability estimate for trainer battles: can the
-    // autoclicker deal the team's total HP within the battle's time limit?
-    // A gym-style one-shot gate would block early rivals forever (Blue 1's
-    // ace has 1678 HP, but a 60s fight only needs sustained damage).
+    // Time-aware winnability estimate for trainer battles (shared helper):
+    // the trainer team's total HP versus sustained damage over the limit.
     canWinTemporaryBattle(battle) {
-        try {
-            const list = battle.getPokemonList();
-            if (!list || !list.length) return true;
-            let totalHP = 0;
-            for (const p of list) totalHP += (p.maxHealth || 0);
-            if (totalHP <= 0) return true;
-            const atk = Math.max(1, this.c.clickAttack || 0);
-            const ec = this.EC;
-            const mult = Math.max(1, (ec && ec.autoClickMultiplier) || 1);
-            const tps = Math.max(1, (ec && ec.ticksPerSecond) || 10);
-            const seconds = (GameConstants.TEMP_BATTLE_TIME || 60000) / 1000;
-            const capacity = atk * mult * tps * seconds * 0.8;   // 20% safety margin
-            return totalHP <= capacity;
-        } catch (e) {
-            this.logError(e, 'canWinTemporaryBattle');
-            return false;
-        }
+        return this.canWinTimedBattle(battle.getPokemonList(), GameConstants.TEMP_BATTLE_TIME || 60000, 1);
     },
 
     findDungeon() {
