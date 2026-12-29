@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.0
+// @version       0.3.1
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -100,6 +100,7 @@ const GameplayBot = {
     gymCooldown: {},          // townName -> timestamp (ms) after a loss
     pendingTempBattle: null,  // { battle } while a bot-started trainer battle runs
     tempBattleCooldown: {},   // battleName -> timestamp (ms) after a loss
+    tempBattleLosses: {},     // battleName -> consecutive losses (paces retries)
     dungeonRunActive: false,
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
@@ -684,10 +685,34 @@ const GameplayBot = {
             try { beaten = App.game.statistics.temporaryBattleDefeated[GameConstants.getTemporaryBattlesIndex(b.name)](); } catch (e) { beaten = 0; }
             if (beaten > 0) continue;                                  // already won
             if (now < (this.tempBattleCooldown[name] || 0)) continue;  // lost recently
-            if (!this.isGymBeatable(b)) continue;                      // too weak for now
+            if (!this.canWinTemporaryBattle(b)) continue;              // can't win in time
             return b;
         }
         return null;
+    },
+
+    // Time-aware winnability estimate for trainer battles: can the
+    // autoclicker deal the team's total HP within the battle's time limit?
+    // A gym-style one-shot gate would block early rivals forever (Blue 1's
+    // ace has 1678 HP, but a 60s fight only needs sustained damage).
+    canWinTemporaryBattle(battle) {
+        try {
+            const list = battle.getPokemonList();
+            if (!list || !list.length) return true;
+            let totalHP = 0;
+            for (const p of list) totalHP += (p.maxHealth || 0);
+            if (totalHP <= 0) return true;
+            const atk = Math.max(1, this.c.clickAttack || 0);
+            const ec = this.EC;
+            const mult = Math.max(1, (ec && ec.autoClickMultiplier) || 1);
+            const tps = Math.max(1, (ec && ec.ticksPerSecond) || 10);
+            const seconds = (GameConstants.TEMP_BATTLE_TIME || 60000) / 1000;
+            const capacity = atk * mult * tps * seconds * 0.8;   // 20% safety margin
+            return totalHP <= capacity;
+        } catch (e) {
+            this.logError(e, 'canWinTemporaryBattle');
+            return false;
+        }
     },
 
     findDungeon() {
@@ -811,12 +836,15 @@ const GameplayBot = {
         try { beaten = App.game.statistics.temporaryBattleDefeated[GameConstants.getTemporaryBattlesIndex(pb.name)](); } catch (e) { /* ignore */ }
         const label = (pb.getDisplayName ? pb.getDisplayName() : pb.name);
         if (beaten > 0) {
+            this.tempBattleLosses[pb.name] = 0;
             this.notify('success', 'Trainer defeated', `Beat <b>${label}</b>!`);
             this.logAction(`Defeated ${label}`);
         } else {
-            this.tempBattleCooldown[pb.name] = Date.now() + 60 * GameConstants.SECOND;
+            this.tempBattleLosses[pb.name] = (this.tempBattleLosses[pb.name] || 0) + 1;
+            const cdSec = Math.min(600, 60 * this.tempBattleLosses[pb.name]);
+            this.tempBattleCooldown[pb.name] = Date.now() + cdSec * GameConstants.SECOND;
             this.notify('warning', 'Trainer battle lost', `Could not defeat <b>${label}</b> in time — grinding to get stronger.`);
-            this.logAction(`Lost to ${label} — grinding`);
+            this.logAction(`Lost to ${label} — retrying in ${cdSec}s`);
         }
         this.pendingTempBattle = null;
     },
