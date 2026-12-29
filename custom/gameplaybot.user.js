@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.1
+// @version       0.4.2
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -109,6 +109,8 @@ const GameplayBot = {
     dungeonRunActive: false,
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
+    dungeonStartedAt: 0,
+    dungeonClearsAtStart: 0,
     travelCooldownUntil: 0,
 
     deps: {},                 // dependency status for the UI
@@ -678,6 +680,13 @@ const GameplayBot = {
             goal = this.findTownPrepGoal(gym, 0);
         }
         if (!goal) return null;
+        if (goal.type === 'dungeon'
+            && (this.dungeonRunActive || Date.now() < this.dungeonCooldownUntil)) {
+            // The chain dungeon just ran (won or failed) and is on
+            // cooldown — grinding anything else beats restarting it every
+            // tick. Prep resumes the dungeon when the cooldown expires.
+            return null;
+        }
         goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
         return goal;
     },
@@ -1024,6 +1033,8 @@ const GameplayBot = {
         if (!dungeon) return;
         this.activeDungeonName = dName;
         this.dungeonRunActive = true;
+        this.dungeonStartedAt = Date.now();
+        try { this.dungeonClearsAtStart = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { this.dungeonClearsAtStart = 0; }
         this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
         try {
             if (this.c.guidesHired) {
@@ -1077,12 +1088,42 @@ const GameplayBot = {
 
     trackDungeon(gs) {
         if (!this.dungeonRunActive) return;
-        if (gs === GameConstants.GameState.dungeon) return;   // still running
+        const now = Date.now();
+        if (gs === GameConstants.GameState.dungeon) {
+            // The dungeon timer only advances when the player MOVES, so a
+            // stalled run (frozen pathfinding, hung catch animation) never
+            // ends by itself and the bot would hold it forever. Wall-clock
+            // cap: force the exit like a manual leave; the cooldown then
+            // paces the retry while other goals grind in the meantime.
+            if (now - this.dungeonStartedAt > 300 * GameConstants.SECOND) {
+                let tl = -1;
+                try { tl = Math.round(DungeonRunner.timeLeft() / 1000); } catch (e) { /* ignore */ }
+                this.logAction(`${this.activeDungeonName} run stalled (${tl}s left) — forcing exit`);
+                try {
+                    DungeonRunner.dungeonFinished(true);
+                    DungeonRunner.fighting(false);
+                    DungeonRunner.fightingBoss(false);
+                    DungeonRunner.returnToTown();
+                    DungeonGuides.endDungeon();
+                } catch (e) { this.logError(e, 'dungeonStall'); }
+            }
+            return;   // still running
+        }
+        // Run ended — win or loss? (clears only increment on a win)
+        const dName = this.activeDungeonName;
+        let cleared = 0;
+        try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { /* ignore */ }
         this.dungeonRunActive = false;
         this.activeDungeonName = null;
-        this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
+        this.dungeonCooldownUntil = now + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
         this.setAutoDungeon(false);
-        this.logAction('Dungeon run finished');
+        if (cleared > this.dungeonClearsAtStart) {
+            this.notify('success', 'Dungeon cleared', `Completed <b>${dName}</b> — ${cleared} clear${cleared === 1 ? '' : 's'} so far.`);
+            this.logAction(`Cleared ${dName} dungeon (${cleared} total)`);
+        } else {
+            this.notify('warning', 'Dungeon failed', `Could not complete <b>${dName}</b> — grinding before the next attempt.`);
+            this.logAction(`${dName} run failed — retrying after cooldown`);
+        }
     },
 
     trackTempBattle(gs) {
