@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.6
+// @version       0.4.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -30,9 +30,11 @@
  *
  *  The bot decides WHERE to be and WHAT to do, then sets the right toggles:
  *
- *    1. Progression  : grind the unlock route(s) of the next gym -> challenge
- *                      it once unlocked and beatable -> beat the Elite
- *                      Four/Champion -> advance the region.
+ *    1. Progression  : walk the next gym's unlock chain (route kills,
+ *                      dungeon clears, trainer battles, and the town
+ *                      access gates — e.g. Indigo Plateau for the Elite
+ *                      Four) -> challenge each gym once unlocked and
+ *                      beatable -> beat the Champion -> advance region.
  *    2. Quests       : follow the active quest line's current quest (route
  *                      grinding, gym challenges, dungeon runs, talking to
  *                      NPCs, capturing a specific Pokémon on its spawn
@@ -443,10 +445,9 @@ const GameplayBot = {
                 this.setAutoDungeon(false);
                 this.setAutoGym(false);
                 this.setAutoClick(true);
-                if (!MapHelper.isTownCurrentLocation(gym.town)) {
-                    if (MapHelper.accessToTown(gym.town)) {
-                        MapHelper.moveToTown(gym.town); // arrive first, challenge next tick
-                    }
+                const townName = this.gymAccessTown(gym);
+                if (townName && !MapHelper.isTownCurrentLocation(townName)) {
+                    MapHelper.moveToTown(townName);     // arrive first, challenge next tick
                 } else {
                     this.challengeGym(gym);
                 }
@@ -539,13 +540,27 @@ const GameplayBot = {
         for (const townName in GymList) {
             const gym = GymList[townName];
             if (!gym || typeof gym.isUnlocked !== 'function' || !gym.isUnlocked()) continue;
-            if (!MapHelper.accessToTown(gym.town)) continue;                  // unreachable for now
+            if (!this.gymAccessTown(gym)) continue;                           // unreachable for now
             if (App.game.badgeCase.hasBadge(gym.badgeReward)) continue;   // already earned
             let idx;
             try { idx = GameConstants.getGymIndex(gym.town); } catch (e) { idx = Infinity; }
             if (idx < bestIdx) { bestIdx = idx; best = gym; }
         }
         return best;
+    },
+
+    // Town the bot must stand in to challenge a gym. Ordinary gyms are
+    // TownList entries, but the Elite Four and Champion Blue are content
+    // of Indigo Plateau Kanto (gym.town = 'Elite Lorelei' etc. has no
+    // TownList entry), so fall back to the gym's parent town (Town.ts
+    // calls addParent on every content item).
+    gymAccessTown(gym) {
+        try {
+            if (MapHelper.accessToTown(gym.town)) return gym.town;
+            const parent = gym.parent;
+            if (parent && MapHelper.accessToTown(parent.name)) return parent.name;
+        } catch (e) { /* ignore */ }
+        return null;
     },
 
     // Badge already earned? (small guard around the observable)
@@ -579,7 +594,7 @@ const GameplayBot = {
     // that is already unlocked → skip it (priority 0 challenges it once
     // winnable). `visited` guards the cyclic routes (13 ↔ 14 etc.).
     findGymPrepGoal(obj, depth, visited) {
-        if (!obj || depth > 8) return null;
+        if (!obj || depth > 12) return null;
         if (!visited) visited = new Set();
         const key = obj.routeName ? `route:${obj.region}:${obj.number}`
             : obj.town ? `gym:${obj.town}`
@@ -634,17 +649,56 @@ const GameplayBot = {
                 if (goal) return goal;
             }
         }
+        // Everything else needs no prep here: badges are either held or
+        // earned by earlier gyms in index order, and quest-line gates
+        // (Sabrina's Team Rocket step, Giovanni's Bill's Errand) are
+        // followed quest-by-quest by the quest-line priority (0.5).
         return null;
     },
 
     findGymPrepRoute() {
         const gym = this.findUpcomingGym();
         if (!gym) return null;
-        try { if (gym.isUnlocked()) return null; } catch (e) { return null; }
-        const goal = this.findGymPrepGoal(gym, 0);
+        let unlocked = false;
+        try { unlocked = gym.isUnlocked(); } catch (e) { return null; }
+        let goal = null;
+        if (!unlocked) {
+            goal = this.findGymPrepGoal(gym, 0);
+        } else if (!this.gymAccessTown(gym)) {
+            // The gym itself is ready but the bot cannot REACH it — the
+            // Elite Four and Champion Blue live in Indigo Plateau, itself
+            // gated by Route 23 kills and a Victory Road clear. Walk the
+            // access town's requirements instead.
+            goal = this.findTownPrepGoal(gym, 0);
+        }
         if (!goal) return null;
         goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
         return goal;
+    },
+
+    // Walk the requirements of the town(s) hosting a gym: gym.town when it
+    // is a real TownList entry, else the parent town (Elite Lorelei etc.
+    // are content of Indigo Plateau Kanto, whose gate is Route 23 kills +
+    // a Victory Road clear).
+    findTownPrepGoal(gym, depth, visited) {
+        if (!visited) visited = new Set();
+        const names = [];
+        if (TownList[gym.town]) names.push(gym.town);
+        try {
+            const p = gym.parent;
+            if (p && TownList[p.name] && names.indexOf(p.name) < 0) names.push(p.name);
+        } catch (e) { /* ignore */ }
+        for (const n of names) {
+            const key = `town:${n}`;
+            if (visited.has(key)) continue;
+            visited.add(key);
+            const town = TownList[n];
+            for (const r of (town && town.requirements) || []) {
+                const goal = this.prepGoalFromRequirement(r, depth + 1, visited);
+                if (goal) return goal;
+            }
+        }
+        return null;
     },
 
     // Gyms are timed battles (GYM_TIME) like trainer fights, not one-shot
@@ -743,7 +797,7 @@ const GameplayBot = {
 
             case 'DefeatGymQuest': {
                 const gym = q.gymTown && GymList[q.gymTown];
-                if (gym && gym.isUnlocked() && MapHelper.accessToTown(gym.town)
+                if (gym && gym.isUnlocked() && this.gymAccessTown(gym)
                     && this.isGymBeatable(gym) && Date.now() >= (this.gymCooldown[gym.town] || 0)) {
                     return { type: 'gym', gym };
                 }
