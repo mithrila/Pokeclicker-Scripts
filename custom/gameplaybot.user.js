@@ -1,0 +1,966 @@
+// ==UserScript==
+// @name          [Pokeclicker] Gameplay Bot
+// @namespace     Pokeclicker Scripts
+// @author        mithrila
+// @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
+// @copyright     https://github.com/mithrila/Pokeclicker-Scripts
+// @license       GPL-3.0 License
+// @version       0.1.0
+//
+// @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
+// @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
+// @downloadURL   https://raw.githubusercontent.com/mithrila/Pokeclicker-Scripts/master/custom/gameplaybot.user.js
+// @updateURL     https://raw.githubusercontent.com/mithrila/Pokeclicker-Scripts/master/custom/gameplaybot.user.js
+//
+// @match         https://www.pokeclicker.com/
+// @icon          https://www.google.com/s2/favicons?domain=pokeclicker.com
+// @grant         unsafeWindow
+// @run-at        document-idle
+// ==/UserScript==
+
+/* ============================================================================
+ *  GAMEPLAY BOT  (Phase 1 — MVP core loop)
+ * ----------------------------------------------------------------------------
+ *  The bot is the decision-maker. It does NOT re-implement clicking, gym
+ *  battles, or dungeon pathfinding — those are delegated to the existing
+ *  scripts:
+ *
+ *    • Enhanced Auto Clicker  -> route/gym/dungeon clicking + auto-dungeon
+ *    • Auto Quest Completer   -> quest list management (start/claim/refresh)
+ *
+ *  The bot decides WHERE to be and WHAT to do, then sets the right toggles:
+ *
+ *    1. Progression  : grind the best route -> challenge the next beatable gym
+ *                      -> beat the Elite Four/Champion -> advance the region.
+ *    2. Quests       : prioritize active Defeat-Gym / Defeat-Dungeon /
+ *                      Gain-Tokens quests (other quest types complete passive-
+ *                      ly through battling & catching).
+ *    3. Dungeons     : run dungeons when tokens are available (or a guide is
+ *                      hired), on a cooldown so it doesn't spam them.
+ *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
+ *                      EVs, Pokédex and quests).
+ *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
+ *
+ *  A ~1s decision tick evaluates a priority-ordered goal and executes it
+ *  idempotently. A small status overlay + a Scripts settings tab are provided.
+ * ========================================================================== */
+
+/* ------------------------------------------------------------------ defaults */
+
+const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
+    tickRate: 1000,        // ms between decision ticks
+    gymThreshold: 1.0,     // challenge a gym when clickAttack >= maxGymHP * this
+    doGyms: true,          // challenge gyms for badges (progression)
+    doTravel: true,        // advance to the next region when able
+    doQuests: true,        // prioritize gym/dungeon/token quests
+    doDungeons: true,      // run dungeons for tokens/loot/EVs
+    dungeonInterval: 180,  // seconds between optional dungeon runs
+    doShopping: true,      // auto-buy Poké Balls
+    ballKeep: 1000,        // minimum Poké Balls to keep
+    ballBatch: 1000,       // how many to buy per restock
+};
+
+const GAMEPLAYBOT_SETTING_DEFS = [
+    { key: 'tickRate',        label: 'Decision interval (ms)',            type: 'number', min: 250,  max: 10000, step: 250 },
+    { key: 'gymThreshold',    label: 'Gym challenge threshold (× max gym HP)', type: 'number', min: 0.25, max: 3, step: 0.05 },
+    { key: 'doGyms',          label: 'Challenge gyms (progression)',      type: 'bool' },
+    { key: 'doTravel',        label: 'Advance regions when ready',        type: 'bool' },
+    { key: 'doQuests',        label: 'Prioritize gym/dungeon/token quests', type: 'bool' },
+    { key: 'doDungeons',      label: 'Run dungeons',                      type: 'bool' },
+    { key: 'dungeonInterval', label: 'Dungeon interval (seconds)',        type: 'number', min: 30,   max: 3600,  step: 30 },
+    { key: 'doShopping',      label: 'Auto-shop Poké Balls',              type: 'bool' },
+    { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
+    { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
+];
+
+/* --------------------------------------------------------------------- bot */
+
+const GameplayBot = {
+    /* ----- runtime state ----- */
+    settings: {},
+    running: true,
+    goal: null,
+    c: {},                    // per-tick cached game state
+    tickCount: 0,
+    recentActions: [],
+
+    pendingGym: null,         // { gym } while a bot-started gym battle runs
+    gymCooldown: {},          // townName -> timestamp (ms) after a loss
+    dungeonRunActive: false,
+    activeDungeonName: null,
+    dungeonCooldownUntil: 0,
+    travelCooldownUntil: 0,
+
+    deps: {},                 // dependency status for the UI
+    depsRetryAt: 0,
+    restartPending: false,
+
+    _loop: null,
+    _lastErrorAt: 0,
+    _lastErrorCtx: '',
+
+    /* ====================================================== lifecycle ==== */
+
+    init() {
+        // Load persisted settings
+        for (const def of GAMEPLAYBOT_SETTING_DEFS) {
+            this.settings[def.key] = loadSetting('gameplaybot_' + def.key, GAMEPLAYBOT_SETTINGS_DEFAULTS[def.key]);
+        }
+        this.running = loadSetting('gameplaybot_running', true);
+
+        this.buildSettingsUI();
+        this.buildStatusUI();
+
+        // First dependency pass + start the decision loop
+        this.ensureDependencies(true);
+        this.startLoop();
+
+        this.logAction('Gameplay Bot initialized');
+        if (!App.isUsingClient) {
+            // Expose for console tinkering under userscript managers
+            unsafeWindow.GameplayBot = this;
+        }
+    },
+
+    startLoop() {
+        this.stopLoop();
+        const rate = Math.max(250, this.settings.tickRate || 1000);
+        this._loop = setInterval(() => this.tick(), rate);
+    },
+
+    stopLoop() {
+        if (this._loop) {
+            clearInterval(this._loop);
+            this._loop = null;
+        }
+    },
+
+    setRunning(on) {
+        this.running = on;
+        saveSetting('gameplaybot_running', on);
+        const btn = document.getElementById('gameplaybot-run');
+        if (btn) {
+            btn.textContent = on ? '⏸' : '▶';
+            btn.title = on ? 'Pause' : 'Resume';
+            btn.classList.replace(on ? 'btn-success' : 'btn-secondary', on ? 'btn-secondary' : 'btn-success');
+        }
+        this.logAction(on ? 'Resumed' : 'Paused');
+        if (!on) this.updateStatus(App.game ? App.game.gameState : -1, 'paused');
+    },
+
+    /* =========================================================== tick ==== */
+
+    isGameReady() {
+        return typeof App !== 'undefined'
+            && App.game
+            && App.game.quests && App.game.party && App.game.wallet && App.game.badgeCase
+            && typeof player !== 'undefined'
+            && player.region !== undefined
+            && App.game.gameState !== undefined;
+    },
+
+    tick() {
+        try {
+            if (!this.isGameReady()) return;
+            this.refreshState();
+            this.ensureDependencies(false);
+            this.tickCount++;
+
+            const gs = this.c.gameState;
+
+            if (!this.running) { this.updateStatus(gs, 'paused'); return; }
+            if (gs === GameConstants.GameState.paused) { this.updateStatus(gs, 'paused'); return; }
+
+            // Temporary battles: just make sure they get clicked (Enhanced Auto Clicker
+            // handles the rest). Frontier/Safari are managed by their own scripts.
+            if (gs === GameConstants.GameState.temporaryBattle) {
+                this.setAutoClick(true);
+                this.updateStatus(gs, 'temporary battle');
+                return;
+            }
+            if (gs === GameConstants.GameState.battleFrontier || gs === GameConstants.GameState.safari) {
+                this.updateStatus(gs, 'activity (other script)');
+                return;
+            }
+
+            this.trackGym(gs);
+            this.trackDungeon(gs);
+
+            if (this.settings.doShopping) this.maybeShop();
+
+            this.maintainGoal(gs);
+            this.executeGoal(gs);
+
+            this.updateStatus(gs, this.goal ? this.goal.type : 'idle');
+        } catch (e) {
+            this.logError(e, 'tick');
+        }
+    },
+
+    refreshState() {
+        const wallet = App.game.wallet;
+        const Currency = GameConstants.Currency;
+        this.c = {
+            gameState: App.game.gameState,
+            region: player.region,
+            route: player.route,
+            town: (player.town && player.town.name) || null,
+            highestRegion: (typeof player.highestRegion === 'function') ? player.highestRegion() : player.region,
+            clickAttack: App.game.party.calculateClickAttack(true),
+            badges: App.game.badgeCase.badgeCount(),
+            money: wallet.currencies[Currency.money](),
+            tokens: wallet.currencies[Currency.dungeonToken](),
+            balls: this.getBallCount(GameConstants.Pokeball.Pokeball),
+            quests: App.game.quests.currentQuests() || [],
+            hasParty: App.game.party.activePartyPokemon.length > 0,
+            guidesHired: !!(typeof DungeonGuides !== 'undefined' && DungeonGuides.hired()),
+        };
+    },
+
+    /* ================================================== dependencies ==== */
+
+    get EC() {
+        return (typeof EnhancedAutoClicker !== 'undefined') ? EnhancedAutoClicker : null;
+    },
+
+    ensureDependencies(force) {
+        const now = Date.now();
+        if (!force && now < this.depsRetryAt) return;
+        this.depsRetryAt = now + 30000;
+
+        let needsRestart = false;
+        const deps = {};
+
+        // Enhanced Auto Clicker — hard dependency (auto-clicking / auto-dungeon)
+        const eacEnabled = localStorage.getItem('enhancedautoclicker') === 'true';
+        const eacLoaded = this.EC !== null;
+        deps.enhancedautoclicker = eacLoaded;
+        if (!eacEnabled) {
+            localStorage.setItem('enhancedautoclicker', 'true');
+            needsRestart = true;
+        } else if (!eacLoaded) {
+            // Enabled but not present this session -> was turned on after launch
+            needsRestart = true;
+        }
+
+        // Auto Quest Completer — soft dependency (quest list management)
+        const aqcEnabled = localStorage.getItem('autoquestcompleter') === 'true';
+        deps.autoquestcompleter = aqcEnabled;
+        if (!aqcEnabled) {
+            localStorage.setItem('autoquestcompleter', 'true');
+            needsRestart = true;
+        }
+
+        this.deps = deps;
+
+        if (needsRestart && !this.restartPending) {
+            this.restartPending = true;
+            this.notify('warning', 'Gameplay Bot',
+                'Enabled a missing dependency script. <b>Restart the app</b> to activate it ' +
+                '(the bot works in a limited mode until then).');
+        }
+    },
+
+    /* ================================================ goal engine ======== */
+
+    maintainGoal(gs) {
+        try {
+            this.goal = this.computeGoal(gs);
+        } catch (e) {
+            this.logError(e, 'computeGoal');
+            // keep the previous goal on error
+        }
+    },
+
+    computeGoal(gs) {
+        const now = Date.now();
+
+        // --- States already in progress: hold the course ---
+        if (gs === GameConstants.GameState.gym) {
+            return this.pendingGym ? { type: 'gym', gym: this.pendingGym.gym } : { type: 'wait', reason: 'gym' };
+        }
+        if (gs === GameConstants.GameState.dungeon) {
+            return { type: 'dungeon', dungeon: this.activeDungeonName };
+        }
+
+        // --- Nothing to battle with yet ---
+        if (!this.c.hasParty) {
+            return { type: 'wait', reason: 'no party / pick a starter' };
+        }
+
+        // 1. Progression: next unbadged, unlocked, beatable gym
+        if (this.settings.doGyms) {
+            const gym = this.findNextGym();
+            if (gym && this.isGymBeatable(gym) && now >= (this.gymCooldown[gym.town] || 0)) {
+                return { type: 'gym', gym };
+            }
+        }
+
+        // 2. Region travel (champion beaten + Pokédex challenge satisfied)
+        if (this.settings.doTravel && now >= this.travelCooldownUntil) {
+            try {
+                if (MapHelper.ableToTravel()) return { type: 'travel' };
+            } catch (e) { /* ignore */ }
+        }
+
+        // 3. Quest-driven dungeons (Defeat-Dungeon / Gain-Tokens) — bypass cooldown
+        if (this.settings.doQuests) {
+            const qd = this.questDungeonGoal();
+            if (qd) return qd;
+        }
+
+        // 4. Optional dungeon on cooldown (tokens available)
+        if (this.settings.doDungeons && !this.dungeonRunActive && now >= this.dungeonCooldownUntil) {
+            const d = this.findDungeon();
+            if (d) {
+                try {
+                    if (DungeonRunner.canStartDungeon(dungeonList[d])) return { type: 'dungeon', dungeon: d };
+                } catch (e) { /* ignore */ }
+            }
+        }
+
+        // 5. Quest-driven gym farming (Defeat-Gym on an already-cleared gym) — filler
+        if (this.settings.doQuests) {
+            const qg = this.questGymGoal();
+            if (qg && this.isGymBeatable(qg) && now >= (this.gymCooldown[qg.town] || 0)) {
+                return { type: 'gym', gym: qg };
+            }
+        }
+
+        // 6. Default: grind the best route
+        return { type: 'route', route: this.bestRoute(), region: this.c.region };
+    },
+
+    executeGoal(gs) {
+        const goal = this.goal;
+        if (!goal) return;
+
+        switch (goal.type) {
+            case 'wait':
+                // Do nothing — another script or the player is handling this state.
+                break;
+
+            case 'gym': {
+                const gym = goal.gym;
+                if (gs === GameConstants.GameState.gym) {
+                    this.setAutoClick(true);            // battle running: just click
+                    break;
+                }
+                this.setAutoDungeon(false);
+                this.setAutoGym(false);
+                this.setAutoClick(true);
+                if (!MapHelper.isTownCurrentLocation(gym.town)) {
+                    if (MapHelper.accessToTown(gym.town)) {
+                        MapHelper.moveToTown(gym.town); // arrive first, challenge next tick
+                    }
+                } else {
+                    this.challengeGym(gym);
+                }
+                break;
+            }
+
+            case 'dungeon': {
+                const dName = goal.dungeon;
+                if (!dName || !dungeonList[dName]) { this.goal = { type: 'route', route: this.bestRoute(), region: this.c.region }; break; }
+                if (gs === GameConstants.GameState.dungeon) {
+                    this.setAutoClick(true);
+                    if (!this.c.guidesHired) this.setAutoDungeon(true);  // let EAC explore
+                    break;
+                }
+                this.setAutoGym(false);
+                this.setAutoClick(true);
+                if (!MapHelper.isTownCurrentLocation(dName)) {
+                    if (MapHelper.accessToTown(dName)) MapHelper.moveToTown(dName);
+                } else {
+                    this.startDungeonRun(dName);
+                }
+                break;
+            }
+
+            case 'travel':
+                this.setAutoClick(false);
+                this.travel();
+                break;
+
+            case 'route': {
+                const route = goal.route;
+                const region = goal.region;
+                this.setAutoDungeon(false);
+                this.setAutoGym(false);
+                if (route && MapHelper.accessToRoute(route, region) && !MapHelper.isRouteCurrentLocation(route, region)) {
+                    MapHelper.moveToRoute(route, region);
+                }
+                this.setAutoClick(true);
+                break;
+            }
+
+            default:
+                break;
+        }
+    },
+
+    /* ================================================== goal helpers ==== */
+
+    findNextGym() {
+        let best = null;
+        let bestIdx = Infinity;
+        for (const townName in GymList) {
+            const gym = GymList[townName];
+            if (!gym || typeof gym.isUnlocked !== 'function' || !gym.isUnlocked()) continue;
+            if (!MapHelper.accessToTown(gym.town)) continue;                  // unreachable for now
+            if (App.game.badgeCase.hasBadge(gym.badgeReward)) continue;   // already earned
+            let idx;
+            try { idx = GameConstants.getGymIndex(gym.town); } catch (e) { idx = Infinity; }
+            if (idx < bestIdx) { bestIdx = idx; best = gym; }
+        }
+        return best;
+    },
+
+    isGymBeatable(gym) {
+        try {
+            const list = gym.getPokemonList();
+            if (!list || !list.length) return true;
+            const maxHP = Math.max.apply(null, list.map((p) => p.maxHealth));
+            return this.c.clickAttack >= maxHP * (this.settings.gymThreshold || 1);
+        } catch (e) {
+            return false;
+        }
+    },
+
+    questDungeonGoal() {
+        for (const q of this.c.quests) {
+            const t = q.constructor.name;
+            if ((t === 'DefeatDungeonQuest' || t === 'DefeatDungeonBossQuest') && q.dungeon && dungeonList[q.dungeon]) {
+                try { if (DungeonRunner.canStartDungeon(dungeonList[q.dungeon])) return { type: 'dungeon', dungeon: q.dungeon }; } catch (e) { /* ignore */ }
+            } else if (t === 'GainTokensQuest') {
+                const d = this.findDungeon();
+                if (d) { try { if (DungeonRunner.canStartDungeon(dungeonList[d])) return { type: 'dungeon', dungeon: d }; } catch (e) { /* ignore */ } }
+            }
+        }
+        return null;
+    },
+
+    questGymGoal() {
+        for (const q of this.c.quests) {
+            if (q.constructor.name === 'DefeatGymQuest' && q.gymTown && GymList[q.gymTown]) {
+                const gym = GymList[q.gymTown];
+                if (gym.isUnlocked() && MapHelper.accessToTown(gym.town)) return gym;
+            }
+        }
+        return null;
+    },
+
+    findDungeon() {
+        const region = this.c.region;
+        const names = (GameConstants.RegionDungeons && GameConstants.RegionDungeons[region]) || [];
+        for (const name of names) {
+            const d = dungeonList[name];
+            if (d && d.isUnlocked() && (!d.hasUnlockedBoss || d.hasUnlockedBoss())) return name;
+        }
+        // Fallback: any unlocked dungeon (earlier regions remain accessible)
+        for (const name in dungeonList) {
+            const d = dungeonList[name];
+            if (d && d.isUnlocked()) return name;
+        }
+        return null;
+    },
+
+    bestRoute() {
+        const region = this.c.region;
+        let route = 0;
+        try { route = QuestHelper.highestOneShotRoute(region) || 0; } catch (e) { route = 0; }
+        if (route > 0 && MapHelper.accessToRoute(route, region)) return route;
+        if (player.route && player.route > 0 && MapHelper.accessToRoute(player.route, region)) return player.route;
+        // Last resort: easiest accessible route in the region
+        try {
+            const all = Routes.getRoutesByRegion(region) || [];
+            for (const r of all) { if (MapHelper.accessToRoute(r.number, region)) return r.number; }
+        } catch (e) { /* ignore */ }
+        return player.route || 1;
+    },
+
+    /* ======================================================= actions ==== */
+
+    challengeGym(gym) {
+        this.pendingGym = { gym };
+        this.setAutoDungeon(false);
+        this.setAutoGym(false);
+        this.setAutoClick(true);
+        try {
+            GymRunner.startGym(gym);
+            this.logAction(`Challenging ${gym.leaderName}'s Gym`);
+        } catch (e) {
+            this.logError(e, 'challengeGym');
+            this.pendingGym = null;
+        }
+    },
+
+    startDungeonRun(dName) {
+        const dungeon = dungeonList[dName];
+        if (!dungeon) return;
+        this.activeDungeonName = dName;
+        this.dungeonRunActive = true;
+        this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
+        try {
+            if (this.c.guidesHired) {
+                // Guides explore automatically; the bot starts the run and clicks battles
+                this.setAutoClick(true);
+                DungeonRunner.initializeDungeon(dungeon);
+            } else {
+                // Enhanced Auto Clicker initializes + pathfinds the dungeon
+                this.setAutoGym(false);
+                this.setAutoDungeon(true);
+                this.setAutoClick(true);
+            }
+            this.logAction(`Running the ${dName} dungeon`);
+        } catch (e) {
+            this.logError(e, 'startDungeonRun');
+        }
+    },
+
+    travel() {
+        this.travelCooldownUntil = Date.now() + 10 * GameConstants.SECOND;
+        try {
+            MapHelper.travelToNextRegion();
+            const nextName = this.regionName(player.region);
+            this.notify('success', 'Region unlocked', `Traveled to <b>${nextName}</b>!`);
+            this.logAction(`Traveled to ${nextName}`);
+        } catch (e) {
+            this.logError(e, 'travel');
+        }
+    },
+
+    /* ==================================================== tracking ======= */
+
+    trackGym(gs) {
+        const pg = this.pendingGym;
+        if (!pg) return;
+        if (gs === GameConstants.GameState.gym) return;   // still battling
+
+        // Gym battle ended — did we earn the badge?
+        let won = false;
+        try { won = App.game.badgeCase.hasBadge(pg.gym.badgeReward); } catch (e) { /* ignore */ }
+        if (won) {
+            this.notify('success', 'Gym cleared', `Defeated <b>${pg.gym.leaderName}</b>!`);
+            this.logAction(`Cleared ${pg.gym.leaderName}'s Gym`);
+        } else {
+            this.gymCooldown[pg.gym.town] = Date.now() + 30 * GameConstants.SECOND;
+            this.notify('warning', 'Gym failed', `Could not defeat <b>${pg.gym.leaderName}</b>. Grinding to get stronger.`);
+            this.logAction(`Lost to ${pg.gym.leaderName} — grinding`);
+        }
+        this.pendingGym = null;
+    },
+
+    trackDungeon(gs) {
+        if (!this.dungeonRunActive) return;
+        if (gs === GameConstants.GameState.dungeon) return;   // still running
+        this.dungeonRunActive = false;
+        this.activeDungeonName = null;
+        this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
+        this.setAutoDungeon(false);
+        this.logAction('Dungeon run finished');
+    },
+
+    /* ===================================================== shopping ====== */
+
+    maybeShop() {
+        this.buyBall(GameConstants.Pokeball.Pokeball, ItemList.Pokeball, this.settings.ballKeep, this.settings.ballBatch);
+    },
+
+    buyBall(ballType, item, keep, batch) {
+        if (!item) return;
+        let count;
+        try { count = this.getBallCount(ballType); } catch (e) { return; }
+        if (count >= keep) return;
+        const want = Math.min(batch, keep - count);
+        try {
+            const cost = item.totalPrice(want);
+            if (App.game.wallet.hasAmount(new Amount(cost, item.currency))) {
+                item.buy(want);
+            }
+        } catch (e) {
+            this.logError(e, 'buyBall');
+        }
+    },
+
+    getBallCount(ballType) {
+        try { return App.game.pokeballs.getBallQuantity(ballType); } catch (e) { return 0; }
+    },
+
+    /* ============================================ delegation toggles ==== */
+
+    setAutoClick(on) {
+        const ec = this.EC;
+        if (!ec) return;
+        if (ec.autoClickState() === on) return;
+        ec.autoClickState(on);
+        try { localStorage.setItem('autoClickState', on); } catch (e) { /* ignore */ }
+        try { ec.toggleAutoClickerLoop(); } catch (e) { this.logError(e, 'setAutoClick'); }
+        this.paintButton('auto-click-start', on);
+    },
+
+    setAutoGym(on) {
+        const ec = this.EC;
+        if (!ec) return;
+        if (ec.autoGymState() === on) return;
+        ec.autoGymState(on);
+        try { localStorage.setItem('autoGymState', on); } catch (e) { /* ignore */ }
+        if (!on) { try { GymRunner.autoRestart(false); } catch (e) { /* ignore */ } }
+        try { ec.toggleAutoClickerLoop(); } catch (e) { /* ignore */ }
+        this.paintButton('auto-gym-start', on, 'Auto Gym');
+    },
+
+    setAutoDungeon(on) {
+        const ec = this.EC;
+        if (!ec) return;
+        if (on && ec.autoGymState && ec.autoGymState()) this.setAutoGym(false);   // mutually exclusive
+        if (ec.autoDungeonState() === on) return;
+        ec.autoDungeonState(on);
+        try { localStorage.setItem('autoDungeonState', on); } catch (e) { /* ignore */ }
+        if (on && ec.autoDungeonTracker) {
+            ec.autoDungeonTracker.ID = -1;                 // force a fresh dungeon scan
+            ec.autoDungeonTracker.stopAfterFinishing = false;
+        }
+        try { ec.toggleAutoClickerLoop(); } catch (e) { /* ignore */ }
+        this.paintButton('auto-dungeon-start', on, 'Auto Dungeon');
+    },
+
+    // Cosmetic: keep Enhanced Auto Clicker's own buttons in sync (best-effort)
+    paintButton(id, on, label) {
+        try {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.classList.remove('btn-success', 'btn-danger', 'btn-warning');
+            el.classList.add(on ? 'btn-success' : 'btn-danger');
+            if (label) el.textContent = `${label} [${on ? 'ON' : 'OFF'}]`;
+        } catch (e) { /* ignore */ }
+    },
+
+    /* ======================================================== status ===== */
+
+    describeGoal() {
+        const g = this.goal;
+        if (!g) return '—';
+        switch (g.type) {
+            case 'wait': return `Waiting (${g.reason || 'idle'})`;
+            case 'gym': return `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`;
+            case 'dungeon': return `Running the ${g.dungeon || '?'} dungeon`;
+            case 'travel': return `Traveling to ${this.regionName(this.c.highestRegion + 1)}`;
+            case 'route': return `Grinding Route ${g.route} (${this.regionName(g.region)})`;
+            default: return g.type;
+        }
+    },
+
+    regionName(region) {
+        try {
+            const n = GameConstants.Region[region];
+            return n ? (n.charAt(0).toUpperCase() + n.slice(1)) : String(region);
+        } catch (e) { return String(region); }
+    },
+
+    updateStatus(gs, mode) {
+        const el = document.getElementById('gameplaybot-body');
+        if (!el || el.style.display === 'none') {
+            const stateEl = document.getElementById('gameplaybot-state');
+            if (stateEl) stateEl.textContent = this.running ? (mode || '') : 'paused';
+            return;
+        }
+        const c = this.c;
+        const stateEl = document.getElementById('gameplaybot-state');
+        if (stateEl) stateEl.textContent = this.running ? (mode || '') : 'paused';
+
+        const set = (id, text) => { const e = document.getElementById(id); if (e) e.textContent = text; };
+        set('gb-goal', this.describeGoal());
+        set('gb-where', c.town ? `Town: ${c.town}` : (c.route ? `Route ${c.route} · ${this.regionName(c.region)}` : this.regionName(c.region)));
+        set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}`);
+        set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
+        set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`);
+
+        const logEl = document.getElementById('gb-log');
+        if (logEl) logEl.innerHTML = this.recentActions.map((a) => `<div>${a}</div>`).join('');
+    },
+
+    fmt(n) {
+        if (n === null || n === undefined || isNaN(n)) return '?';
+        if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+        if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+        if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+        return String(Math.floor(n));
+    },
+
+    logAction(msg) {
+        const time = new Date().toLocaleTimeString();
+        this.recentActions.unshift(`${time} — ${msg}`);
+        if (this.recentActions.length > 6) this.recentActions.length = 6;
+        const logEl = document.getElementById('gb-log');
+        if (logEl) logEl.innerHTML = this.recentActions.map((a) => `<div>${a}</div>`).join('');
+    },
+
+    notify(type, title, message) {
+        try {
+            Notifier.notify({
+                type: (NotificationConstants.NotificationOption && NotificationConstants.NotificationOption[type]) || type,
+                title,
+                message,
+                timeout: GameConstants.SECOND * 8,
+            });
+        } catch (e) { /* ignore */ }
+    },
+
+    logError(e, ctx) {
+        const now = Date.now();
+        if (now - this._lastErrorAt < 5000 && this._lastErrorCtx === ctx) return;
+        this._lastErrorAt = now;
+        this._lastErrorCtx = ctx;
+        console.error(`[GameplayBot] ${ctx}:`, e);
+    },
+
+    /* ============================================================= UI ==== */
+
+    buildStatusUI() {
+        if (document.getElementById('gameplaybot-panel')) return;
+
+        const panel = document.createElement('div');
+        panel.id = 'gameplaybot-panel';
+        panel.style.cssText = 'position:fixed;bottom:8px;right:8px;z-index:2000;' +
+            'background:rgba(30,30,38,0.92);color:#eee;border:1px solid #555;border-radius:8px;' +
+            'font-size:11px;max-width:280px;box-shadow:0 2px 8px rgba(0,0,0,0.5);font-family:inherit;';
+
+        const header = document.createElement('div');
+        header.style.cssText = 'display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:pointer;' +
+            'border-bottom:1px solid #555;font-weight:bold;';
+        header.innerHTML = `<span>🤖 Gameplay Bot</span>` +
+            `<span id="gameplaybot-state" style="flex:1;font-weight:normal;color:#9cf;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>`;
+        const runBtn = document.createElement('button');
+        runBtn.id = 'gameplaybot-run';
+        runBtn.className = 'btn btn-sm ' + (this.running ? 'btn-secondary' : 'btn-success');
+        runBtn.style.cssText = 'padding:0 6px;font-size:10px;';
+        runBtn.textContent = this.running ? '⏸' : '▶';
+        runBtn.title = this.running ? 'Pause' : 'Resume';
+        runBtn.addEventListener('click', (ev) => { ev.stopPropagation(); this.setRunning(!this.running); });
+        const collapseBtn = document.createElement('button');
+        collapseBtn.className = 'btn btn-sm btn-outline-secondary';
+        collapseBtn.style.cssText = 'padding:0 6px;font-size:10px;';
+        collapseBtn.textContent = '–';
+        collapseBtn.title = 'Collapse';
+        collapseBtn.addEventListener('click', (ev) => { ev.stopPropagation(); this.toggleBody(); });
+        header.appendChild(runBtn);
+        header.appendChild(collapseBtn);
+        header.addEventListener('click', () => this.toggleBody());
+
+        const body = document.createElement('div');
+        body.id = 'gameplaybot-body';
+        body.style.cssText = 'padding:6px 8px;display:flex;flex-direction:column;gap:3px;';
+        body.innerHTML =
+            `<div id="gb-goal" style="color:#ffd479;font-weight:bold;"></div>` +
+            `<div id="gb-where"></div>` +
+            `<div id="gb-stats"></div>` +
+            `<div id="gb-res"></div>` +
+            `<div id="gb-deps" style="color:#aaa;"></div>` +
+            `<div id="gb-log" style="margin-top:3px;border-top:1px dashed #555;padding-top:3px;color:#bbb;max-height:90px;overflow:auto;"></div>`;
+
+        panel.appendChild(header);
+        panel.appendChild(body);
+        document.body.appendChild(panel);
+    },
+
+    toggleBody() {
+        const body = document.getElementById('gameplaybot-body');
+        if (!body) return;
+        const hidden = body.style.display === 'none';
+        body.style.display = hidden ? 'flex' : 'none';
+    },
+
+    buildSettingsUI() {
+        let settingsBody;
+        try {
+            settingsBody = createScriptSettingsContainer('Gameplay Bot');
+        } catch (e) {
+            this.logError(e, 'buildSettingsUI');
+            return;
+        }
+        if (!settingsBody) return;
+
+        for (const def of GAMEPLAYBOT_SETTING_DEFS) {
+            const tr = document.createElement('tr');
+            const value = this.settings[def.key];
+            if (def.type === 'bool') {
+                tr.innerHTML =
+                    `<td class="p-2 col-md-8"><label class="m-0" for="gb-set-${def.key}">${def.label}</label></td>` +
+                    `<td class="p-2 col-md-4" style="text-align:right;"><input id="gb-set-${def.key}" type="checkbox"></td>`;
+                settingsBody.appendChild(tr);
+                const input = tr.querySelector('input');
+                input.checked = !!value;
+                input.addEventListener('change', () => {
+                    this.settings[def.key] = input.checked;
+                    saveSetting('gameplaybot_' + def.key, input.checked);
+                    if (def.key === 'tickRate') this.startLoop();
+                });
+            } else {
+                tr.innerHTML =
+                    `<td class="p-2 col-md-8"><label class="m-0" for="gb-set-${def.key}">${def.label}</label></td>` +
+                    `<td class="p-2 col-md-4"><input id="gb-set-${def.key}" type="number" class="form-control form-control-sm" ` +
+                    `min="${def.min}" max="${def.max}" step="${def.step}" style="max-width:110px;margin-left:auto;"></td>`;
+                settingsBody.appendChild(tr);
+                const input = tr.querySelector('input');
+                input.value = value;
+                input.addEventListener('change', () => {
+                    let v = parseFloat(input.value);
+                    if (isNaN(v)) v = GAMEPLAYBOT_SETTINGS_DEFAULTS[def.key];
+                    v = Math.min(def.max, Math.max(def.min, v));
+                    input.value = v;
+                    this.settings[def.key] = v;
+                    saveSetting('gameplaybot_' + def.key, v);
+                    if (def.key === 'tickRate') this.startLoop();
+                });
+            }
+        }
+    },
+};
+
+/* ======================================================================== */
+/*  Shared script helpers (same pattern as the other Pokeclicker scripts)    */
+/* ======================================================================== */
+
+function loadSetting(key, defaultVal) {
+    var val;
+    try {
+        val = JSON.parse(localStorage.getItem(key));
+        if (val == null || typeof val !== typeof defaultVal || (typeof val == 'object' && val.constructor.name !== defaultVal.constructor.name)) {
+            throw new Error;
+        }
+    } catch {
+        val = defaultVal;
+        localStorage.setItem(key, JSON.stringify(defaultVal));
+    }
+    return val;
+}
+
+function saveSetting(key, val) {
+    localStorage.setItem(key, JSON.stringify(val));
+}
+
+/**
+ * Creates container for scripts settings in the settings menu, adding scripts tab if it doesn't exist yet
+ */
+function createScriptSettingsContainer(name) {
+    const settingsID = name.replaceAll(/s/g, '').toLowerCase();
+    var settingsContainer = document.getElementById('settings-scripts-container');
+
+    // Create scripts settings tab if it doesn't exist yet
+    if (!settingsContainer) {
+        // Fixes the Scripts nav item getting wrapped to the bottom by increasing the max width of the window
+        document.querySelector('#settingsModal div').style.maxWidth = '850px';
+        // Create and attach script settings tab link
+        const settingTabs = document.querySelector('#settingsModal ul.nav-tabs');
+        const li = document.createElement('li');
+        li.classList.add('nav-item');
+        li.innerHTML = `<a class="nav-link" href="#settings-scripts" data-toggle="tab">Scripts</a>`;
+        settingTabs.appendChild(li);
+        // Create and attach script settings tab contents
+        const tabContent = document.querySelector('#settingsModal .tab-content');
+        scriptSettings = document.createElement('div');
+        scriptSettings.classList.add('tab-pane');
+        scriptSettings.setAttribute('id', 'settings-scripts');
+        tabContent.appendChild(scriptSettings);
+        settingsContainer = document.createElement('div');
+        settingsContainer.setAttribute('id', 'settings-scripts-container');
+        scriptSettings.appendChild(settingsContainer);
+    }
+
+    // Create settings container
+    const settingsTable = document.createElement('table');
+    settingsTable.classList.add('table', 'table-striped', 'table-hover', 'm-0');
+    const header = document.createElement('thead');
+    header.innerHTML = `<tr><th colspan="2">${name}</th></tr>`;
+    settingsTable.appendChild(header);
+    const settingsBody = document.createElement('tbody');
+    settingsBody.setAttribute('id', `settings-scripts-${settingsID}`);
+    settingsTable.appendChild(settingsBody);
+
+    // Insert settings container in alphabetical order
+    let settingsList = Array.from(settingsContainer.children);
+    let insertBefore = settingsList.find(elem => elem.querySelector('tbody').id > `settings-scripts-${settingsID}`);
+    if (insertBefore) {
+        insertBefore.before(settingsTable);
+    } else {
+        settingsContainer.appendChild(settingsTable);
+    }
+
+    return settingsBody;
+}
+
+function loadEpheniaScript(scriptName, initFunction, priorityFunction) {
+    function reportScriptError(scriptName, error) {
+        console.error(`Error while initializing '${scriptName}' userscript:\n${error}`);
+        Notifier.notify({
+            type: NotificationConstants.NotificationOption.warning,
+            title: scriptName,
+            message: `The '${scriptName}' userscript crashed while loading. Check for updates or disable the script, then restart the game.\n\nReport script issues to the script developer, not to the Pokéclicker team.`,
+            timeout: GameConstants.DAY,
+        });
+    }
+    const windowObject = !App.isUsingClient ? unsafeWindow : window;
+    // Inject handlers if they don't exist yet
+    if (windowObject.epheniaScriptInitializers === undefined) {
+        windowObject.epheniaScriptInitializers = {};
+        const oldInit = Preload.hideSplashScreen;
+        var hasInitialized = false;
+
+        // Initializes scripts once enough of the game has loaded
+        Preload.hideSplashScreen = function (...args) {
+            var result = oldInit.apply(this, args);
+            if (App.game && !hasInitialized) {
+                // Initialize all attached userscripts
+                Object.entries(windowObject.epheniaScriptInitializers).forEach(([scriptName, initFunction]) => {
+                    try {
+                        initFunction();
+                    } catch (e) {
+                        reportScriptError(scriptName, e);
+                    }
+                });
+                hasInitialized = true;
+            }
+            return result;
+        }
+    }
+
+    // Prevent issues with duplicate script names
+    if (windowObject.epheniaScriptInitializers[scriptName] !== undefined) {
+        console.warn(`Duplicate '${scriptName}' userscripts found!`);
+        Notifier.notify({
+            type: NotificationConstants.NotificationOption.warning,
+            title: scriptName,
+            message: `Duplicate '${scriptName}' userscripts detected. This could cause unpredictable behavior and is not recommended.`,
+            timeout: GameConstants.DAY,
+        });
+        let number = 2;
+        while (windowObject.epheniaScriptInitializers[`${scriptName} ${number}`] !== undefined) {
+            number++;
+        }
+        scriptName = `${scriptName} ${number}`;
+    }
+    // Add initializer for this particular script
+    windowObject.epheniaScriptInitializers[scriptName] = initFunction;
+    // Run any functions that need to execute before the game starts
+    if (priorityFunction) {
+        $(document).ready(() => {
+            try {
+                priorityFunction();
+            } catch (e) {
+                reportScriptError(scriptName, e);
+                // Remove main initialization function
+                windowObject.epheniaScriptInitializers[scriptName] = () => null;
+            }
+        });
+    }
+}
+
+function initGameplayBot() {
+    GameplayBot.init();
+}
+
+/* Boot: run in the desktop client only when enabled, always under userscript managers */
+if (!App.isUsingClient || localStorage.getItem('gameplaybot') === 'true') {
+    loadEpheniaScript('gameplaybot', initGameplayBot);
+}
