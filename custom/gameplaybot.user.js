@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.2
+// @version       0.3.3
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -39,7 +39,9 @@
  *                      quest types complete passively through battling.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
- *                      gym challenges.
+ *                      gym challenges, and the bot grinds their unlock routes
+ *                      before that badge lands (Gary: 10 Route 22 kills
+ *                      before any Boulder badge).
  *    3. Dungeons     : run dungeons when tokens are available (or a guide is
  *                      hired), on a cooldown so it doesn't spam them.
  *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
@@ -355,6 +357,18 @@ const GameplayBot = {
             if (tb) return { type: 'tempBattle', battle: tb };
         }
 
+        // 0.25 Expiring trainer battles: an unbeaten trainer battle that
+        //    locks forever when its `less` badge requirement flips (Gary:
+        //    0 Boulder badges) gets its unlock route ground first — the
+        //    battle is lost permanently once that badge is earned, and a
+        //    fresh save starts with 0 Route 22 kills.
+        if (this.settings.doTempBattles) {
+            const risk = this.findAtRiskTempBattle();
+            if (risk) {
+                return { type: 'route', route: risk.route, region: risk.region, questLine: `Save ${risk.label}` };
+            }
+        }
+
         // 0.5 The main quest line: act on the active quest line's current
         //    quest (route grinding, gym, dungeon, talking to NPCs, capturing
         //    a specific Pokémon). Passive steps (catching, money, mining, ...)
@@ -458,7 +472,7 @@ const GameplayBot = {
                 this.tempBattleCooldown[b.name] = Date.now() + 90 * GameConstants.SECOND;
                 try {
                     TemporaryBattleRunner.startBattle(b);
-                    this.logAction(`Fighting ${b.getDisplayName ? b.getDisplayName() : b.name}`);
+                    this.logAction(`Fighting ${this.battleLabel(b)}`);
                 } catch (e) {
                     this.logError(e, 'tempBattle');
                     this.pendingTempBattle = null;
@@ -723,6 +737,52 @@ const GameplayBot = {
         return this.canWinTimedBattle(battle.getPokemonList(), GameConstants.TEMP_BATTLE_TIME || 60000, 1);
     },
 
+    // "Rival Blue (Blue 1)" — display name plus the internal battle key,
+    // since several battles share a display name (Blue 1 vs Blue 2).
+    battleLabel(b) {
+        if (!b) return 'a Trainer';
+        const dn = b.getDisplayName ? b.getDisplayName() : b.name;
+        return (b.name && b.name !== dn) ? `${dn} (${b.name})` : dn;
+    },
+
+    // An unbeaten trainer battle carrying a `less` badge requirement for a
+    // badge the player doesn't have yet locks forever the moment that badge
+    // is earned (Blue 1/Gary: GymBadgeRequirement(Boulder, less), and the
+    // tutorial hands out Boulder early). While it is still locked by route
+    // kills, return the first accessible unlock route so the bot can save
+    // the battle before the quest line walks it into the badge gym.
+    findAtRiskTempBattle() {
+        if (typeof TemporaryBattleList === 'undefined') return null;
+        for (const name in TemporaryBattleList) {
+            const b = TemporaryBattleList[name];
+            if (!b || !b.requirements) continue;
+            let beaten = 0;
+            try { beaten = App.game.statistics.temporaryBattleDefeated[GameConstants.getTemporaryBattlesIndex(b.name)](); } catch (e) { beaten = 0; }
+            if (beaten > 0) continue;                    // already won
+            if (b.isUnlocked()) continue;                // priority 0 handles it
+            let expirable = false;
+            const unlockRoutes = [];
+            for (const r of b.requirements) {
+                if (!r || !r.constructor) continue;
+                if (r.constructor.name === 'GymBadgeRequirement'
+                    && r.option === GameConstants.AchievementOption.less) {
+                    let held = false;
+                    try { held = App.game.badgeCase.hasBadge(r.badge); } catch (e) { held = true; }
+                    if (!held) expirable = true;         // badge not earned yet → clock is ticking
+                } else if (r.constructor.name === 'RouteKillRequirement' && !r.isCompleted()) {
+                    unlockRoutes.push(r);
+                }
+            }
+            if (!expirable || !unlockRoutes.length) continue;
+            for (const r of unlockRoutes) {
+                if (MapHelper.accessToRoute(r.route, r.region)) {
+                    return { battle: b, label: this.battleLabel(b), route: r.route, region: r.region };
+                }
+            }
+        }
+        return null;
+    },
+
     findDungeon() {
         const region = this.c.region;
         const names = (GameConstants.RegionDungeons && GameConstants.RegionDungeons[region]) || [];
@@ -842,7 +902,7 @@ const GameplayBot = {
         // Trainer battle ended — did we win?
         let beaten = 0;
         try { beaten = App.game.statistics.temporaryBattleDefeated[GameConstants.getTemporaryBattlesIndex(pb.name)](); } catch (e) { /* ignore */ }
-        const label = (pb.getDisplayName ? pb.getDisplayName() : pb.name);
+        const label = this.battleLabel(pb);
         if (beaten > 0) {
             this.tempBattleLosses[pb.name] = 0;
             this.notify('success', 'Trainer defeated', `Beat <b>${label}</b>!`);
@@ -1019,7 +1079,7 @@ const GameplayBot = {
             case 'gym': base = `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`; break;
             case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon`; break;
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
-            case 'tempBattle': base = `Challenging ${g.battle && g.battle.getDisplayName ? g.battle.getDisplayName() : 'a Trainer'}`; break;
+            case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
             case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})`; break;
             default: base = g.type; break;
