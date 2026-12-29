@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.5
+// @version       0.3.6
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -569,36 +569,69 @@ const GameplayBot = {
     },
 
     // Gym prep: resolve the upcoming gym's unlock chain into an actionable
-    // goal. A gym can be locked behind route kills on a route that is
-    // itself still locked (Route 4 needs 10 Route 3 kills AND a Mt. Moon
-    // clear before Misty's Route 4 kills even exist), so walk the
-    // requirement tree: unmet route kills on an accessible route -> grind
-    // it; a still-locked route -> recurse into its requirements; a
-    // dungeon clear -> run that dungeon. Gyms locked by anything else
-    // (badges, developments, ...) return null and the bot falls through
-    // to the normal quest/route goals.
-    findGymPrepGoal(obj, depth) {
-        if (!obj || depth > 3) return null;
+    // goal. The chain can be several links deep and mix gate types —
+    // route kills, dungeon clears, trainer battles (Surge needs Blue 3,
+    // which needs 10 Route 6 kills, which needs the Route 5 → 25 → 24
+    // chain) and "one of many" alternatives — so walk the requirement
+    // tree: unmet route kills on an accessible route → grind it; a
+    // still-locked route/battle → recurse into ITS requirements; a
+    // dungeon clear → run that dungeon when startable; a trainer battle
+    // that is already unlocked → skip it (priority 0 challenges it once
+    // winnable). `visited` guards the cyclic routes (13 ↔ 14 etc.).
+    findGymPrepGoal(obj, depth, visited) {
+        if (!obj || depth > 8) return null;
+        if (!visited) visited = new Set();
+        const key = obj.routeName ? `route:${obj.region}:${obj.number}`
+            : obj.town ? `gym:${obj.town}`
+            : obj.name ? `battle:${obj.name}` : null;
+        if (key) {
+            if (visited.has(key)) return null;
+            visited.add(key);
+        }
         for (const r of obj.requirements || []) {
-            if (!r || !r.constructor) continue;
-            if (r.constructor.name === 'RouteKillRequirement'
-                && typeof r.isCompleted === 'function' && !r.isCompleted()) {
-                if (MapHelper.accessToRoute(r.route, r.region)) {
-                    return { type: 'route', route: r.route, region: r.region };
-                }
-                let route = null;
-                try { route = Routes.getRoute(r.region, r.route); } catch (e) { /* ignore */ }
-                const sub = this.findGymPrepGoal(route, depth + 1);
-                if (sub) return sub;
-            } else if (r.constructor.name === 'ClearDungeonRequirement'
-                && typeof r.isCompleted === 'function' && !r.isCompleted()) {
-                let dName = null;
-                try { dName = GameConstants.RegionDungeons.flat()[r.dungeonIndex]; } catch (e) { /* ignore */ }
-                if (dName && dungeonList[dName]) {
-                    try {
-                        if (DungeonRunner.canStartDungeon(dungeonList[dName])) return { type: 'dungeon', dungeon: dName };
-                    } catch (e) { /* ignore */ }
-                }
+            const goal = this.prepGoalFromRequirement(r, depth, visited);
+            if (goal) return goal;
+        }
+        return null;
+    },
+
+    // One requirement of a gym/route/battle chain → an actionable goal,
+    // or null when this particular gate needs no prep (completed, an
+    // unknown type, or a trainer battle that priority 0 already covers).
+    prepGoalFromRequirement(r, depth, visited) {
+        if (!r || !r.constructor) return null;
+        const cname = r.constructor.name;
+        if (cname === 'RouteKillRequirement'
+            && typeof r.isCompleted === 'function' && !r.isCompleted()) {
+            if (MapHelper.accessToRoute(r.route, r.region)) {
+                return { type: 'route', route: r.route, region: r.region };
+            }
+            let route = null;
+            try { route = Routes.getRoute(r.region, r.route); } catch (e) { /* ignore */ }
+            return this.findGymPrepGoal(route, depth + 1, visited);
+        }
+        if (cname === 'ClearDungeonRequirement'
+            && typeof r.isCompleted === 'function' && !r.isCompleted()) {
+            let dName = null;
+            try { dName = GameConstants.RegionDungeons.flat()[r.dungeonIndex]; } catch (e) { /* ignore */ }
+            if (dName && dungeonList[dName]) {
+                try {
+                    if (DungeonRunner.canStartDungeon(dungeonList[dName])) return { type: 'dungeon', dungeon: dName };
+                } catch (e) { /* ignore */ }
+            }
+            return null;
+        }
+        if (cname === 'TemporaryBattleRequirement') {
+            const b = (typeof TemporaryBattleList !== 'undefined') ? TemporaryBattleList[r.battleName] : null;
+            if (b && typeof b.isUnlocked === 'function' && !b.isUnlocked()) {
+                return this.findGymPrepGoal(b, depth + 1, visited);
+            }
+            return null;   // unlocked → priority 0 challenges it when winnable
+        }
+        if (cname === 'OneFromManyRequirement' && Array.isArray(r.requirements)) {
+            for (const sub of r.requirements) {
+                const goal = this.prepGoalFromRequirement(sub, depth + 1, visited);
+                if (goal) return goal;
             }
         }
         return null;
@@ -859,19 +892,30 @@ const GameplayBot = {
         return null;
     },
 
+    // Progression-aware dungeon pick: run the LEAST-cleared unlocked
+    // dungeon instead of always the region's first — re-running Viridian
+    // Forest forever stalls the chain that needs, e.g., Rock Tunnel
+    // (Route 8/12 access, Blue 4). Ties fall back to region order.
     findDungeon() {
-        const region = this.c.region;
-        const names = (GameConstants.RegionDungeons && GameConstants.RegionDungeons[region]) || [];
-        for (const name of names) {
+        const candidates = [];
+        const regionNames = (GameConstants.RegionDungeons && GameConstants.RegionDungeons[this.c.region]) || [];
+        for (const name of regionNames) {
             const d = dungeonList[name];
-            if (d && d.isUnlocked() && (!d.hasUnlockedBoss || d.hasUnlockedBoss())) return name;
+            if (d && d.isUnlocked() && (!d.hasUnlockedBoss || d.hasUnlockedBoss())) candidates.push(name);
         }
-        // Fallback: any unlocked dungeon (earlier regions remain accessible)
         for (const name in dungeonList) {
+            if (candidates.indexOf(name) >= 0) continue;
             const d = dungeonList[name];
-            if (d && d.isUnlocked()) return name;
+            if (d && d.isUnlocked()) candidates.push(name);
         }
-        return null;
+        let best = null;
+        let bestCleared = Infinity;
+        for (const name of candidates) {
+            let cleared = 0;
+            try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(name)](); } catch (e) { cleared = 0; }
+            if (cleared < bestCleared) { bestCleared = cleared; best = name; }
+        }
+        return best;
     },
 
     bestRoute() {
