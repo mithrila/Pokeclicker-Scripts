@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.0
+// @version       0.4.1
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -633,6 +633,12 @@ const GameplayBot = {
                 try {
                     if (DungeonRunner.canStartDungeon(dungeonList[dName])) return { type: 'dungeon', dungeon: dName };
                 } catch (e) { /* ignore */ }
+                // Not startable yet — the dungeon's own town may be
+                // locked (Rock Tunnel needs 10 Route 10 kills + Cascade).
+                // Walk the town's requirements so the chain stays
+                // actionable instead of silently dropping the goal.
+                const townGoal = this.prepGoalFromTownName(dName, depth, visited);
+                if (townGoal) return townGoal;
             }
             return null;
         }
@@ -689,14 +695,25 @@ const GameplayBot = {
             if (p && TownList[p.name] && names.indexOf(p.name) < 0) names.push(p.name);
         } catch (e) { /* ignore */ }
         for (const n of names) {
-            const key = `town:${n}`;
-            if (visited.has(key)) continue;
-            visited.add(key);
-            const town = TownList[n];
-            for (const r of (town && town.requirements) || []) {
-                const goal = this.prepGoalFromRequirement(r, depth + 1, visited);
-                if (goal) return goal;
-            }
+            const goal = this.prepGoalFromTownName(n, depth, visited);
+            if (goal) return goal;
+        }
+        return null;
+    },
+
+    // Requirements of one named TownList entry -> an actionable goal, or
+    // null. Shared by gym access towns and dungeon towns (a dungeon's
+    // isUnlocked() is gated by its DungeonTown entry, so an unstartable
+    // dungeon chain-walks the town's requirements too).
+    prepGoalFromTownName(townName, depth, visited) {
+        const town = TownList[townName];
+        if (!town) return null;
+        const key = `town:${townName}`;
+        if (visited.has(key)) return null;
+        visited.add(key);
+        for (const r of town.requirements || []) {
+            const goal = this.prepGoalFromRequirement(r, depth + 1, visited);
+            if (goal) return goal;
         }
         return null;
     },
