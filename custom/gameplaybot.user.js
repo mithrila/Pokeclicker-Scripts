@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.1.0
+// @version       0.2.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -32,9 +32,10 @@
  *
  *    1. Progression  : grind the best route -> challenge the next beatable gym
  *                      -> beat the Elite Four/Champion -> advance the region.
- *    2. Quests       : prioritize active Defeat-Gym / Defeat-Dungeon /
- *                      Gain-Tokens quests (other quest types complete passive-
- *                      ly through battling & catching).
+ *    2. Quests       : follow the active quest line's current quest (route
+ *                      grinding, gym challenges, dungeon runs, talking to
+ *                      NPCs), then any other active list quests. Remaining
+ *                      quest types complete passively through battling.
  *    3. Dungeons     : run dungeons when tokens are available (or a guide is
  *                      hired), on a cooldown so it doesn't spam them.
  *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
@@ -56,6 +57,7 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     doDungeons: true,      // run dungeons for tokens/loot/EVs
     dungeonInterval: 180,  // seconds between optional dungeon runs
     doShopping: true,      // auto-buy Poké Balls
+    doKeyItems: true,      // auto-buy key items with quest points
     ballKeep: 1000,        // minimum Poké Balls to keep
     ballBatch: 1000,       // how many to buy per restock
 };
@@ -65,10 +67,11 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'gymThreshold',    label: 'Gym challenge threshold (× max gym HP)', type: 'number', min: 0.25, max: 3, step: 0.05 },
     { key: 'doGyms',          label: 'Challenge gyms (progression)',      type: 'bool' },
     { key: 'doTravel',        label: 'Advance regions when ready',        type: 'bool' },
-    { key: 'doQuests',        label: 'Prioritize gym/dungeon/token quests', type: 'bool' },
+    { key: 'doQuests',        label: 'Follow quest line & active quests', type: 'bool' },
     { key: 'doDungeons',      label: 'Run dungeons',                      type: 'bool' },
     { key: 'dungeonInterval', label: 'Dungeon interval (seconds)',        type: 'number', min: 30,   max: 3600,  step: 30 },
     { key: 'doShopping',      label: 'Auto-shop Poké Balls',              type: 'bool' },
+    { key: 'doKeyItems',      label: 'Auto-buy key items (quest points)', type: 'bool' },
     { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
     { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
 ];
@@ -209,12 +212,36 @@ const GameplayBot = {
             clickAttack: App.game.party.calculateClickAttack(true),
             badges: App.game.badgeCase.badgeCount(),
             money: wallet.currencies[Currency.money](),
+            questPoints: wallet.currencies[Currency.questPoint](),
             tokens: wallet.currencies[Currency.dungeonToken](),
             balls: this.getBallCount(GameConstants.Pokeball.Pokeball),
             quests: App.game.quests.currentQuests() || [],
             hasParty: App.game.party.activePartyPokemon.length > 0,
             guidesHired: !!(typeof DungeonGuides !== 'undefined' && DungeonGuides.hired()),
+            questLine: null,
+            questText: null,
         };
+        this.readActiveQuestLine();
+    },
+
+    // Reads the first active (started) quest line for the status display.
+    readActiveQuestLine() {
+        try {
+            const lines = (App.game.quests.questLines && App.game.quests.questLines()) || [];
+            const started = (typeof QuestLineState !== 'undefined' && QuestLineState.started !== undefined)
+                ? QuestLineState.started : 1;
+            for (const ql of lines) {
+                if (!ql || ql.state() !== started || ql.curQuest() >= ql.totalQuests) continue;
+                this.c.questLine = (ql.displayName ? ql.displayName() : ql.name) || null;
+                const q = ql.curQuestObject();
+                if (q) {
+                    let text = '';
+                    try { text = q.customDescription || q.defaultDescription || q.constructor.name || ''; } catch (e) { /* ignore */ }
+                    this.c.questText = text.length > 70 ? `${text.slice(0, 70)}…` : text;
+                }
+                break;
+            }
+        } catch (e) { /* ignore */ }
     },
 
     /* ================================================== dependencies ==== */
@@ -288,6 +315,14 @@ const GameplayBot = {
             return { type: 'wait', reason: 'no party / pick a starter' };
         }
 
+        // 0. The main quest line: act on the active quest line's current quest
+        //    (route grinding, gym, dungeon, talking to NPCs). Passive steps
+        //    (catching, money, mining, ...) fall through to the goals below.
+        if (this.settings.doQuests) {
+            const qlg = this.questLineGoal();
+            if (qlg) return qlg;
+        }
+
         // 1. Progression: next unbadged, unlocked, beatable gym
         if (this.settings.doGyms) {
             const gym = this.findNextGym();
@@ -303,10 +338,10 @@ const GameplayBot = {
             } catch (e) { /* ignore */ }
         }
 
-        // 3. Quest-driven dungeons (Defeat-Dungeon / Gain-Tokens) — bypass cooldown
+        // 3. Other active quests (random list: defeat/gym/dungeon/talk goals)
         if (this.settings.doQuests) {
-            const qd = this.questDungeonGoal();
-            if (qd) return qd;
+            const qg = this.questListGoal();
+            if (qg) return qg;
         }
 
         // 4. Optional dungeon on cooldown (tokens available)
@@ -319,15 +354,7 @@ const GameplayBot = {
             }
         }
 
-        // 5. Quest-driven gym farming (Defeat-Gym on an already-cleared gym) — filler
-        if (this.settings.doQuests) {
-            const qg = this.questGymGoal();
-            if (qg && this.isGymBeatable(qg) && now >= (this.gymCooldown[qg.town] || 0)) {
-                return { type: 'gym', gym: qg };
-            }
-        }
-
-        // 6. Default: grind the best route
+        // 5. Default: grind the best route
         return { type: 'route', route: this.bestRoute(), region: this.c.region };
     },
 
@@ -373,6 +400,23 @@ const GameplayBot = {
                     if (MapHelper.accessToTown(dName)) MapHelper.moveToTown(dName);
                 } else {
                     this.startDungeonRun(dName);
+                }
+                break;
+            }
+
+            case 'talkNPC': {
+                this.setAutoClick(true);
+                if (!MapHelper.isTownCurrentLocation(goal.town)) {
+                    if (MapHelper.accessToTown(goal.town)) MapHelper.moveToTown(goal.town);
+                } else {
+                    try {
+                        if (!goal.npc.talkedTo()) {
+                            goal.npc.setTalkedTo();
+                            this.logAction(`Talked to ${goal.npc.name || 'an NPC'}`);
+                        }
+                    } catch (e) {
+                        this.logError(e, 'talkNPC');
+                    }
                 }
                 break;
             }
@@ -427,26 +471,120 @@ const GameplayBot = {
         }
     },
 
-    questDungeonGoal() {
-        for (const q of this.c.quests) {
-            const t = q.constructor.name;
-            if ((t === 'DefeatDungeonQuest' || t === 'DefeatDungeonBossQuest') && q.dungeon && dungeonList[q.dungeon]) {
-                try { if (DungeonRunner.canStartDungeon(dungeonList[q.dungeon])) return { type: 'dungeon', dungeon: q.dungeon }; } catch (e) { /* ignore */ }
-            } else if (t === 'GainTokensQuest') {
-                const d = this.findDungeon();
-                if (d) { try { if (DungeonRunner.canStartDungeon(dungeonList[d])) return { type: 'dungeon', dungeon: d }; } catch (e) { /* ignore */ } }
+    /* --------------------------------------------- quest line / quests ==== */
+
+    // The active quest line's current quest — the "main quest line" the bot
+    // follows. Lines are checked in creation order; the first line whose
+    // current quest maps to an actionable goal wins.
+    questLineGoal() {
+        let lines = [];
+        try { lines = (App.game.quests.questLines && App.game.quests.questLines()) || []; } catch (e) { return null; }
+        const started = (typeof QuestLineState !== 'undefined' && QuestLineState.started !== undefined)
+            ? QuestLineState.started : 1;
+        for (const ql of lines) {
+            if (!ql || typeof ql.state !== 'function' || ql.state() !== started) continue;
+            let cur = 0, total = 0;
+            try { cur = ql.curQuest(); total = ql.totalQuests; } catch (e) { continue; }
+            if (cur >= total) continue;
+            let q = null;
+            try { q = ql.curQuestObject(); } catch (e) { /* ignore */ }
+            const goal = this.goalFromQuest(q);
+            if (goal) {
+                goal.questLine = ql.name;
+                try { goal.questText = q.customDescription || q.defaultDescription || q.constructor.name || ''; } catch (e) { /* ignore */ }
+                return goal;
             }
         }
         return null;
     },
 
-    questGymGoal() {
+    // Any in-progress quest from the random quest list (managed by Auto Quest
+    // Completer). Same dispatcher as quest lines.
+    questListGoal() {
         for (const q of this.c.quests) {
-            if (q.constructor.name === 'DefeatGymQuest' && q.gymTown && GymList[q.gymTown]) {
-                const gym = GymList[q.gymTown];
-                if (gym.isUnlocked() && MapHelper.accessToTown(gym.town)) return gym;
-            }
+            const goal = this.goalFromQuest(q);
+            if (goal) return goal;
         }
+        return null;
+    },
+
+    // Map a quest to a bot goal. Returns null for passive quests (catching,
+    // money, tokens, mining, berries, ...) that progress on their own while
+    // the bot does anything else.
+    goalFromQuest(q) {
+        if (!q) return null;
+
+        // MultipleQuestsQuest: several sub-quests progress together
+        if (Array.isArray(q.quests)) {
+            for (const sub of q.quests) {
+                const goal = this.goalFromQuest(sub);
+                if (goal) return goal;
+            }
+            return null;
+        }
+
+        const t = q.constructor.name;
+        switch (t) {
+            case 'DefeatPokemonsQuest': {
+                // Grind the quest's route until the kills are done
+                if (q.route && q.region !== undefined && MapHelper.accessToRoute(q.route, q.region)) {
+                    return { type: 'route', route: q.route, region: q.region };
+                }
+                return null;
+            }
+
+            case 'DefeatGymQuest': {
+                const gym = q.gymTown && GymList[q.gymTown];
+                if (gym && gym.isUnlocked() && MapHelper.accessToTown(gym.town)
+                    && this.isGymBeatable(gym) && Date.now() >= (this.gymCooldown[gym.town] || 0)) {
+                    return { type: 'gym', gym };
+                }
+                return null;
+            }
+
+            case 'DefeatDungeonQuest':
+            case 'DefeatDungeonBossQuest': {
+                if (q.dungeon && dungeonList[q.dungeon]) {
+                    try {
+                        if (DungeonRunner.canStartDungeon(dungeonList[q.dungeon])) return { type: 'dungeon', dungeon: q.dungeon };
+                    } catch (e) { /* ignore */ }
+                }
+                return null;
+            }
+
+            case 'GainTokensQuest': {
+                // Run dungeons while this quest is active (tokens also come
+                // from catching, but dungeons are the fast lane)
+                const d = this.findDungeon();
+                if (d) {
+                    try {
+                        if (DungeonRunner.canStartDungeon(dungeonList[d])) return { type: 'dungeon', dungeon: d };
+                    } catch (e) { /* ignore */ }
+                }
+                return null;
+            }
+
+            case 'TalkToNPCQuest': {
+                if (q.npc) {
+                    const town = this.findNpcTown(q.npc);
+                    if (town) return { type: 'talkNPC', npc: q.npc, town };
+                }
+                return null;
+            }
+
+            default:
+                return null;   // passive quest types
+        }
+    },
+
+    // Which town hosts a given NPC (TownList entries carry `npcs` arrays).
+    findNpcTown(npc) {
+        try {
+            for (const name in TownList) {
+                const town = TownList[name];
+                if (town.npcs && town.npcs.indexOf(npc) >= 0) return town.name;
+            }
+        } catch (e) { this.logError(e, 'findNpcTown'); }
         return null;
     },
 
@@ -565,21 +703,63 @@ const GameplayBot = {
 
     maybeShop() {
         this.buyBall(GameConstants.Pokeball.Pokeball, ItemList.Pokeball, this.settings.ballKeep, this.settings.ballBatch);
+        if (this.settings.doKeyItems) this.buyKeyItems();
+        this.buyQuestBalls();
     },
 
+    // Item.buy is all-or-nothing, so halve the wanted amount until the wallet
+    // covers it (keeps early-game shopping working with little money).
     buyBall(ballType, item, keep, batch) {
         if (!item) return;
         let count;
         try { count = this.getBallCount(ballType); } catch (e) { return; }
         if (count >= keep) return;
-        const want = Math.min(batch, keep - count);
+        let want = Math.min(batch, keep - count);
         try {
-            const cost = item.totalPrice(want);
-            if (App.game.wallet.hasAmount(new Amount(cost, item.currency))) {
-                item.buy(want);
+            while (want > 0 && !App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) {
+                want = Math.floor(want / 2);
             }
+            if (want > 0) item.buy(want);
         } catch (e) {
             this.logError(e, 'buyBall');
+        }
+    },
+
+    // Key items (Dungeon Ticket, Explorer Kit, Event Calendar, ...) cost quest
+    // points and gate much of the progression — buy them as soon as affordable.
+    buyKeyItems() {
+        let items;
+        try {
+            items = Object.values(ItemList).filter((i) => i && i.constructor.name === 'BuyKeyItem');
+        } catch (e) { return; }
+        for (const item of items) {
+            try {
+                if (item.isSoldOut()) continue;
+                if (App.game.wallet.hasAmount(new Amount(item.totalPrice(1), item.currency))) {
+                    item.buy(1);
+                    this.logAction(`Bought ${item.displayName || item.name}`);
+                }
+            } catch (e) { this.logError(e, 'buyKeyItems'); }
+        }
+    },
+
+    // BuyPokeballsQuest requests a specific ball type — restock that too.
+    buyQuestBalls() {
+        for (const q of this.c.quests) {
+            if (q.constructor.name !== 'BuyPokeballsQuest') continue;
+            const ballValue = q.pokeball;
+            if (ballValue === undefined || ballValue === GameConstants.Pokeball.Pokeball) continue;
+            const item = ItemList[GameConstants.Pokeball[ballValue]];
+            if (!item) continue;
+            try {
+                const count = this.getBallCount(ballValue);
+                if (count >= this.settings.ballKeep) continue;
+                let want = Math.min(this.settings.ballBatch, this.settings.ballKeep - count);
+                while (want > 0 && !App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) {
+                    want = Math.floor(want / 2);
+                }
+                if (want > 0) item.buy(want);
+            } catch (e) { this.logError(e, 'buyQuestBalls'); }
         }
     },
 
@@ -641,14 +821,17 @@ const GameplayBot = {
     describeGoal() {
         const g = this.goal;
         if (!g) return '—';
+        let base;
         switch (g.type) {
             case 'wait': return `Waiting (${g.reason || 'idle'})`;
             case 'gym': return `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`;
             case 'dungeon': return `Running the ${g.dungeon || '?'} dungeon`;
+            case 'talkNPC': return `Talking to an NPC in ${g.town}`;
             case 'travel': return `Traveling to ${this.regionName(this.c.highestRegion + 1)}`;
             case 'route': return `Grinding Route ${g.route} (${this.regionName(g.region)})`;
             default: return g.type;
         }
+        return g.questLine ? `${base} [${g.questLine}]` : base;
     },
 
     regionName(region) {
@@ -671,8 +854,11 @@ const GameplayBot = {
 
         const set = (id, text) => { const e = document.getElementById(id); if (e) e.textContent = text; };
         set('gb-goal', this.describeGoal());
+        set('gb-quest', this.c.questLine
+            ? `${this.c.questLine}${this.c.questText ? `: ${this.c.questText}` : ''}`
+            : 'No active quest line');
         set('gb-where', c.town ? `Town: ${c.town}` : (c.route ? `Route ${c.route} · ${this.regionName(c.region)}` : this.regionName(c.region)));
-        set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}`);
+        set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}  ·  ★${this.fmt(c.questPoints)}`);
         set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
         set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`);
 
@@ -753,6 +939,7 @@ const GameplayBot = {
         body.style.cssText = 'padding:6px 8px;display:flex;flex-direction:column;gap:3px;';
         body.innerHTML =
             `<div id="gb-goal" style="color:#ffd479;font-weight:bold;"></div>` +
+            `<div id="gb-quest" style="color:#8fd6a0;"></div>` +
             `<div id="gb-where"></div>` +
             `<div id="gb-stats"></div>` +
             `<div id="gb-res"></div>` +
