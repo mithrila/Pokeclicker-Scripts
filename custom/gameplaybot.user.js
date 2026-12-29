@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.3
+// @version       0.4.4
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -334,7 +334,11 @@ const GameplayBot = {
             this.goal = this.computeGoal(gs);
         } catch (e) {
             this.logError(e, 'computeGoal');
-            // keep the previous goal on error
+            // keep the previous goal on error — but surface the failure so a
+            // frozen goal is visible in the overlay instead of looking like
+            // a deliberate choice.
+            this.lastComputeError = (e && e.message) ? String(e.message) : String(e);
+            this.lastComputeErrorAt = Date.now();
         }
     },
 
@@ -370,7 +374,7 @@ const GameplayBot = {
         if (this.settings.doTempBattles) {
             const risk = this.findAtRiskTempBattle();
             if (risk) {
-                return { type: 'route', route: risk.route, region: risk.region, questLine: `Save ${risk.label}` };
+                return { type: 'route', route: risk.route, region: risk.region, via: 'trainer-save', questLine: `Save ${risk.label}` };
             }
         }
 
@@ -426,7 +430,7 @@ const GameplayBot = {
         }
 
         // 5. Default: grind the best route
-        return { type: 'route', route: this.bestRoute(), region: this.c.region };
+        return { type: 'route', route: this.bestRoute(), region: this.c.region, via: 'grind' };
     },
 
     executeGoal(gs) {
@@ -641,6 +645,15 @@ const GameplayBot = {
                 // actionable instead of silently dropping the goal.
                 const townGoal = this.prepGoalFromTownName(dName, depth, visited);
                 if (townGoal) return townGoal;
+                // Town requirements are met — what's missing is TOKENS
+                // (canStartDungeon = tokens + unlocked + boss). Farm them
+                // in the cheapest startable dungeon instead of dropping
+                // the link: without this the chain dies at, e.g., Mt. Moon
+                // after the Route 3 kills and the bot drifts onto side
+                // quests (the Route 22 magnet) until the tokens happen
+                // to trickle in from wherever it wanders.
+                const farm = this.findStartableDungeon();
+                if (farm) return { type: 'dungeon', dungeon: farm, farm: true };
             }
             return null;
         }
@@ -680,11 +693,15 @@ const GameplayBot = {
             goal = this.findTownPrepGoal(gym, 0);
         }
         if (!goal) return null;
+        goal.via = 'gym-prep';
         if (goal.type === 'dungeon'
-            && (this.dungeonRunActive || Date.now() < this.dungeonCooldownUntil)) {
+            && (this.dungeonRunActive || (Date.now() < this.dungeonCooldownUntil && !goal.farm))) {
             // The chain dungeon just ran (won or failed) and is on
             // cooldown — grinding anything else beats restarting it every
             // tick. Prep resumes the dungeon when the cooldown expires.
+            // Token-farm goals (farm: true) are exempt from the cooldown:
+            // they ARE the between-run grinding, and the run-active flag
+            // already paces them.
             return null;
         }
         goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
@@ -779,6 +796,7 @@ const GameplayBot = {
             const goal = this.goalFromQuest(q);
             if (goal) {
                 goal.questLine = ql.name;
+                goal.via = 'quest-line';
                 try { goal.questText = q.customDescription || q.defaultDescription || q.constructor.name || ''; } catch (e) { /* ignore */ }
                 return goal;
             }
@@ -791,7 +809,7 @@ const GameplayBot = {
     questListGoal() {
         for (const q of this.c.quests) {
             const goal = this.goalFromQuest(q);
-            if (goal) return goal;
+            if (goal) { goal.via = 'quest-list'; return goal; }
         }
         return null;
     },
@@ -993,6 +1011,25 @@ const GameplayBot = {
         for (const name of candidates) {
             let cleared = 0;
             try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(name)](); } catch (e) { cleared = 0; }
+            if (cleared < bestCleared) { bestCleared = cleared; best = name; }
+        }
+        return best;
+    },
+
+    // Least-cleared dungeon that can actually START right now (tokens +
+    // unlocked + boss). Used by gym prep to farm tokens for a town-ready
+    // but unaffordable chain dungeon (e.g. Mt. Moon after the Route 3
+    // kills) so the chain keeps moving instead of drifting.
+    findStartableDungeon() {
+        let best = null;
+        let bestCleared = Infinity;
+        for (const name in dungeonList) {
+            const d = dungeonList[name];
+            if (!d || typeof d.isUnlocked !== 'function' || !d.isUnlocked()) continue;
+            if (d.hasUnlockedBoss && !d.hasUnlockedBoss()) continue;
+            try { if (!DungeonRunner.canStartDungeon(d)) continue; } catch (e) { continue; }
+            let cleared = 0;
+            try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(name)](); } catch (e) { /* ignore */ }
             if (cleared < bestCleared) { bestCleared = cleared; best = name; }
         }
         return best;
@@ -1322,11 +1359,11 @@ const GameplayBot = {
         switch (g.type) {
             case 'wait': base = `Waiting (${g.reason || 'idle'})`; break;
             case 'gym': base = `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`; break;
-            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon`; break;
+            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon${g.via ? ` [${g.via}]` : ''}`; break;
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
-            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})`; break;
+            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}`; break;
             default: base = g.type; break;
         }
         return g.questLine ? `${base} · ${g.questLine}` : base;
@@ -1351,7 +1388,11 @@ const GameplayBot = {
         if (stateEl) stateEl.textContent = this.running ? (mode || '') : 'paused';
 
         const set = (id, text) => { const e = document.getElementById(id); if (e) e.textContent = text; };
-        set('gb-goal', this.describeGoal());
+        let goalText = this.describeGoal();
+        if (this.lastComputeErrorAt && Date.now() - this.lastComputeErrorAt < 15000) {
+            goalText += `  ⚠ ${this.lastComputeError}`;   // frozen-goal warning
+        }
+        set('gb-goal', goalText);
         set('gb-quest', this.c.questLine
             ? `${this.c.questLine}${this.c.questText ? `: ${this.c.questText}` : ''}`
             : 'No active quest line');
