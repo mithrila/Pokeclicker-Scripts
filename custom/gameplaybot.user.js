@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.2.0
+// @version       0.3.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -34,12 +34,17 @@
  *                      -> beat the Elite Four/Champion -> advance the region.
  *    2. Quests       : follow the active quest line's current quest (route
  *                      grinding, gym challenges, dungeon runs, talking to
- *                      NPCs), then any other active list quests. Remaining
+ *                      NPCs, capturing a specific Pokémon on its spawn
+ *                      route), then any other active list quests. Remaining
  *                      quest types complete passively through battling.
+ *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
+ *                      — some expire once a badge is earned, so they outrank
+ *                      gym challenges.
  *    3. Dungeons     : run dungeons when tokens are available (or a guide is
  *                      hired), on a cooldown so it doesn't spam them.
  *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
- *                      EVs, Pokédex and quests).
+ *                      EVs, Pokédex and quests) and assign balls to every
+ *                      catch filter so no defeated Pokémon goes uncaptured.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *
  *  A ~1s decision tick evaluates a priority-ordered goal and executes it
@@ -58,6 +63,8 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     dungeonInterval: 180,  // seconds between optional dungeon runs
     doShopping: true,      // auto-buy Poké Balls
     doKeyItems: true,      // auto-buy key items with quest points
+    doTempBattles: true,   // challenge trainer battles (rival Gary & co.)
+    doCatchFilters: true,  // give every catch filter a ball (no wasted kills)
     ballKeep: 1000,        // minimum Poké Balls to keep
     ballBatch: 1000,       // how many to buy per restock
 };
@@ -72,6 +79,8 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'dungeonInterval', label: 'Dungeon interval (seconds)',        type: 'number', min: 30,   max: 3600,  step: 30 },
     { key: 'doShopping',      label: 'Auto-shop Poké Balls',              type: 'bool' },
     { key: 'doKeyItems',      label: 'Auto-buy key items (quest points)', type: 'bool' },
+    { key: 'doTempBattles',   label: 'Challenge trainer battles',         type: 'bool' },
+    { key: 'doCatchFilters',  label: 'Manage catch filters (balls)',      type: 'bool' },
     { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
     { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
 ];
@@ -89,6 +98,8 @@ const GameplayBot = {
 
     pendingGym: null,         // { gym } while a bot-started gym battle runs
     gymCooldown: {},          // townName -> timestamp (ms) after a loss
+    pendingTempBattle: null,  // { battle } while a bot-started trainer battle runs
+    tempBattleCooldown: {},   // battleName -> timestamp (ms) after a loss
     dungeonRunActive: false,
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
@@ -188,6 +199,7 @@ const GameplayBot = {
 
             this.trackGym(gs);
             this.trackDungeon(gs);
+            this.trackTempBattle(gs);
 
             if (this.settings.doShopping) this.maybeShop();
 
@@ -224,14 +236,12 @@ const GameplayBot = {
         this.readActiveQuestLine();
     },
 
-    // Reads the first active (started) quest line for the status display.
+    // Reads the first active quest line for the status display.
     readActiveQuestLine() {
         try {
             const lines = (App.game.quests.questLines && App.game.quests.questLines()) || [];
-            const started = (typeof QuestLineState !== 'undefined' && QuestLineState.started !== undefined)
-                ? QuestLineState.started : 1;
             for (const ql of lines) {
-                if (!ql || ql.state() !== started || ql.curQuest() >= ql.totalQuests) continue;
+                if (!this.isActiveQuestLine(ql)) continue;
                 this.c.questLine = (ql.displayName ? ql.displayName() : ql.name) || null;
                 const q = ql.curQuestObject();
                 if (q) {
@@ -242,6 +252,27 @@ const GameplayBot = {
                 break;
             }
         } catch (e) { /* ignore */ }
+    },
+
+    // A quest line is "active" when its state is started/suspended or — as a
+    // defensive fallback that does not depend on the state enum resolving —
+    // when its current quest object is a real, in-progress quest.
+    isActiveQuestLine(ql) {
+        if (!ql || typeof ql.curQuest !== 'function') return false;
+        let cur = 0, total = 0;
+        try { cur = ql.curQuest(); total = ql.totalQuests; } catch (e) { return false; }
+        if (cur >= total) return false;
+        let st;
+        try { st = ql.state(); } catch (e) { st = null; }
+        const started = (typeof QuestLineState !== 'undefined' && QuestLineState.started !== undefined)
+            ? QuestLineState.started : 1;
+        const suspended = (typeof QuestLineState !== 'undefined' && QuestLineState.suspended !== undefined)
+            ? QuestLineState.suspended : 3;
+        if (st === started || st === suspended) return true;
+        try {
+            const q = ql.curQuestObject();
+            return !!(q && typeof q.inProgress === 'function' && q.inProgress());
+        } catch (e) { return false; }
     },
 
     /* ================================================== dependencies ==== */
@@ -315,9 +346,18 @@ const GameplayBot = {
             return { type: 'wait', reason: 'no party / pick a starter' };
         }
 
-        // 0. The main quest line: act on the active quest line's current quest
-        //    (route grinding, gym, dungeon, talking to NPCs). Passive steps
-        //    (catching, money, mining, ...) fall through to the goals below.
+        // 0. Trainer battles (rivals etc.). Some expire once a badge is
+        //    earned (e.g. the rival's first battle needs 0 badges), so they
+        //    outrank both the quest line and gym challenges.
+        if (this.settings.doTempBattles) {
+            const tb = this.findTemporaryBattle();
+            if (tb) return { type: 'tempBattle', battle: tb };
+        }
+
+        // 0.5 The main quest line: act on the active quest line's current
+        //    quest (route grinding, gym, dungeon, talking to NPCs, capturing
+        //    a specific Pokémon). Passive steps (catching, money, mining, ...)
+        //    fall through to the goals below.
         if (this.settings.doQuests) {
             const qlg = this.questLineGoal();
             if (qlg) return qlg;
@@ -404,6 +444,27 @@ const GameplayBot = {
                 break;
             }
 
+            case 'tempBattle': {
+                const b = goal.battle;
+                if (gs === GameConstants.GameState.temporaryBattle) {
+                    this.setAutoClick(true);            // battle running: just click
+                    break;
+                }
+                this.setAutoDungeon(false);
+                this.setAutoGym(false);
+                this.setAutoClick(true);
+                this.pendingTempBattle = b;
+                this.tempBattleCooldown[b.name] = Date.now() + 90 * GameConstants.SECOND;
+                try {
+                    TemporaryBattleRunner.startBattle(b);
+                    this.logAction(`Fighting ${b.getDisplayName ? b.getDisplayName() : b.name}`);
+                } catch (e) {
+                    this.logError(e, 'tempBattle');
+                    this.pendingTempBattle = null;
+                }
+                break;
+            }
+
             case 'talkNPC': {
                 this.setAutoClick(true);
                 if (!MapHelper.isTownCurrentLocation(goal.town)) {
@@ -479,13 +540,8 @@ const GameplayBot = {
     questLineGoal() {
         let lines = [];
         try { lines = (App.game.quests.questLines && App.game.quests.questLines()) || []; } catch (e) { return null; }
-        const started = (typeof QuestLineState !== 'undefined' && QuestLineState.started !== undefined)
-            ? QuestLineState.started : 1;
         for (const ql of lines) {
-            if (!ql || typeof ql.state !== 'function' || ql.state() !== started) continue;
-            let cur = 0, total = 0;
-            try { cur = ql.curQuest(); total = ql.totalQuests; } catch (e) { continue; }
-            if (cur >= total) continue;
+            if (!this.isActiveQuestLine(ql)) continue;
             let q = null;
             try { q = ql.curQuestObject(); } catch (e) { /* ignore */ }
             const goal = this.goalFromQuest(q);
@@ -564,6 +620,16 @@ const GameplayBot = {
                 return null;
             }
 
+            case 'CaptureSpecificPokemonQuest': {
+                // Grind a route where the target Pokémon spawns so the
+                // captures actually count (easiest spawn route first).
+                if (q.pokemon && q.pokemon.name) {
+                    const target = this.findRouteForPokemon(q.pokemon.name);
+                    if (target) return { type: 'route', route: target.route, region: target.region };
+                }
+                return null;
+            }
+
             case 'TalkToNPCQuest': {
                 if (q.npc) {
                     const town = this.findNpcTown(q.npc);
@@ -585,6 +651,42 @@ const GameplayBot = {
                 if (town.npcs && town.npcs.indexOf(npc) >= 0) return town.name;
             }
         } catch (e) { this.logError(e, 'findNpcTown'); }
+        return null;
+    },
+
+    // Easiest accessible route in the current region where the Pokémon spawns
+    // (land or water). Capture quests progress fastest where every defeat is
+    // a capture attempt, and getRoutesByRegion lists routes in difficulty
+    // order — so the first matching route is the easy choice.
+    findRouteForPokemon(name) {
+        const region = this.c.region;
+        try {
+            const routes = Routes.getRoutesByRegion(region) || [];
+            for (const r of routes) {
+                const p = r.pokemon;
+                if (!p) continue;
+                const spawns = (p.land && p.land.indexOf(name) >= 0) || (p.water && p.water.indexOf(name) >= 0);
+                if (spawns && MapHelper.accessToRoute(r.number, region)) return { route: r.number, region };
+            }
+        } catch (e) { this.logError(e, 'findRouteForPokemon'); }
+        return null;
+    },
+
+    // First trainer battle that is unlocked, not yet beaten, not on a loss
+    // cooldown, and beatable with the current click attack.
+    findTemporaryBattle() {
+        if (typeof TemporaryBattleList === 'undefined') return null;
+        const now = Date.now();
+        for (const name in TemporaryBattleList) {
+            const b = TemporaryBattleList[name];
+            if (!b || typeof b.isUnlocked !== 'function' || !b.isUnlocked()) continue;
+            let beaten = 0;
+            try { beaten = App.game.statistics.temporaryBattleDefeated[GameConstants.getTemporaryBattlesIndex(b.name)](); } catch (e) { beaten = 0; }
+            if (beaten > 0) continue;                                  // already won
+            if (now < (this.tempBattleCooldown[name] || 0)) continue;  // lost recently
+            if (!this.isGymBeatable(b)) continue;                      // too weak for now
+            return b;
+        }
         return null;
     },
 
@@ -699,12 +801,33 @@ const GameplayBot = {
         this.logAction('Dungeon run finished');
     },
 
+    trackTempBattle(gs) {
+        const pb = this.pendingTempBattle;
+        if (!pb) return;
+        if (gs === GameConstants.GameState.temporaryBattle) return;   // still battling
+
+        // Trainer battle ended — did we win?
+        let beaten = 0;
+        try { beaten = App.game.statistics.temporaryBattleDefeated[GameConstants.getTemporaryBattlesIndex(pb.name)](); } catch (e) { /* ignore */ }
+        const label = (pb.getDisplayName ? pb.getDisplayName() : pb.name);
+        if (beaten > 0) {
+            this.notify('success', 'Trainer defeated', `Beat <b>${label}</b>!`);
+            this.logAction(`Defeated ${label}`);
+        } else {
+            this.tempBattleCooldown[pb.name] = Date.now() + 60 * GameConstants.SECOND;
+            this.notify('warning', 'Trainer battle lost', `Could not defeat <b>${label}</b> in time — grinding to get stronger.`);
+            this.logAction(`Lost to ${label} — grinding`);
+        }
+        this.pendingTempBattle = null;
+    },
+
     /* ===================================================== shopping ====== */
 
     maybeShop() {
         this.buyBall(GameConstants.Pokeball.Pokeball, ItemList.Pokeball, this.settings.ballKeep, this.settings.ballBatch);
         if (this.settings.doKeyItems) this.buyKeyItems();
         this.buyQuestBalls();
+        if (this.settings.doCatchFilters) this.manageCatchFilters();
     },
 
     // Item.buy is all-or-nothing, so halve the wanted amount until the wallet
@@ -761,6 +884,39 @@ const GameplayBot = {
                 if (want > 0) item.buy(want);
             } catch (e) { this.logError(e, 'buyQuestBalls'); }
         }
+    },
+
+    // The game skips the capture throw entirely when the matched catch
+    // filter's ball is None (the default for already-caught Pokémon: no
+    // re-captures → no tokens, no capture-quest progress). Assign the
+    // cheapest stocked ball to every enabled filter that has none, so every
+    // defeated Pokémon gets a capture attempt.
+    manageCatchFilters() {
+        try {
+            const pf = App.game.pokeballFilters;
+            if (!pf || typeof pf.list !== 'function') return;
+            const list = pf.list() || [];
+            for (const f of list) {
+                if (!f || typeof f.ball !== 'function') continue;
+                if (typeof f.enabled === 'function' && !f.enabled()) continue;
+                if (f.ball() !== GameConstants.Pokeball.None) continue;
+                const ball = this.cheapestStockedBall();
+                if (ball !== GameConstants.Pokeball.None) f.ball(ball);
+            }
+        } catch (e) { this.logError(e, 'manageCatchFilters'); }
+    },
+
+    cheapestStockedBall() {
+        const order = [
+            GameConstants.Pokeball.Pokeball,
+            GameConstants.Pokeball.Greatball,
+            GameConstants.Pokeball.Ultraball,
+            GameConstants.Pokeball.Masterball,
+        ];
+        for (const b of order) {
+            if (this.getBallCount(b) > 0) return b;
+        }
+        return GameConstants.Pokeball.None;
     },
 
     getBallCount(ballType) {
@@ -823,15 +979,16 @@ const GameplayBot = {
         if (!g) return '—';
         let base;
         switch (g.type) {
-            case 'wait': return `Waiting (${g.reason || 'idle'})`;
-            case 'gym': return `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`;
-            case 'dungeon': return `Running the ${g.dungeon || '?'} dungeon`;
-            case 'talkNPC': return `Talking to an NPC in ${g.town}`;
-            case 'travel': return `Traveling to ${this.regionName(this.c.highestRegion + 1)}`;
-            case 'route': return `Grinding Route ${g.route} (${this.regionName(g.region)})`;
-            default: return g.type;
+            case 'wait': base = `Waiting (${g.reason || 'idle'})`; break;
+            case 'gym': base = `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`; break;
+            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon`; break;
+            case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
+            case 'tempBattle': base = `Challenging ${g.battle && g.battle.getDisplayName ? g.battle.getDisplayName() : 'a Trainer'}`; break;
+            case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
+            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})`; break;
+            default: base = g.type; break;
         }
-        return g.questLine ? `${base} [${g.questLine}]` : base;
+        return g.questLine ? `${base} · ${g.questLine}` : base;
     },
 
     regionName(region) {
