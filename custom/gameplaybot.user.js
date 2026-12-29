@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.2
+// @version       0.4.3
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -998,17 +998,30 @@ const GameplayBot = {
         return best;
     },
 
+    // Hardest ACCESSIBLE route the party can one-shot with a click. The old
+    // QuestHelper.highestOneShotRoute scans route NUMBERS high-to-low, but
+    // Kanto's high numbers (22-26) are the EASY early routes - a mid-game
+    // party short-circuits onto Route 22 and camps there forever. Scan the
+    // region's insertion list (≈ difficulty order, easiest first) backwards
+    // and test against click attack - what the autoclicker actually deals
+    // per hit - not the party's base attack stat.
     bestRoute() {
         const region = this.c.region;
-        let route = 0;
-        try { route = QuestHelper.highestOneShotRoute(region) || 0; } catch (e) { route = 0; }
-        if (route > 0 && MapHelper.accessToRoute(route, region)) return route;
-        if (player.route && player.route > 0 && MapHelper.accessToRoute(player.route, region)) return player.route;
-        // Last resort: easiest accessible route in the region
         try {
             const all = Routes.getRoutesByRegion(region) || [];
-            for (const r of all) { if (MapHelper.accessToRoute(r.number, region)) return r.number; }
-        } catch (e) { /* ignore */ }
+            const atk = Math.max(1, this.c.clickAttack || 0);
+            for (let i = all.length - 1; i >= 0; i--) {
+                const r = all[i];
+                if (!r || !MapHelper.accessToRoute(r.number, region)) continue;
+                let hp = Infinity;
+                try { hp = PokemonFactory.routeHealth(r.number, region); } catch (e) { /* ignore */ }
+                if (hp < atk) return r.number;
+            }
+            // Nothing one-shottable: stay on the current route (grinding
+            // still progresses, just slower), else the easiest accessible.
+            if (player.route && player.route > 0 && MapHelper.accessToRoute(player.route, region)) return player.route;
+            for (const r of all) { if (r && MapHelper.accessToRoute(r.number, region)) return r.number; }
+        } catch (e) { this.logError(e, 'bestRoute'); }
         return player.route || 1;
     },
 
@@ -1342,7 +1355,12 @@ const GameplayBot = {
         set('gb-quest', this.c.questLine
             ? `${this.c.questLine}${this.c.questText ? `: ${this.c.questText}` : ''}`
             : 'No active quest line');
-        set('gb-where', c.town ? `Town: ${c.town}` : (c.route ? `Route ${c.route} · ${this.regionName(c.region)}` : this.regionName(c.region)));
+        // player.town persists after moveToRoute, so prefer the route while
+        // one is active - otherwise the overlay shows a stale town (e.g.
+        // "Town: Bill's House" while grinding Route 22).
+        set('gb-where', c.route && c.route > 0
+            ? `Route ${c.route} · ${this.regionName(c.region)}`
+            : (c.town ? `Town: ${c.town}` : this.regionName(c.region)));
         set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}  ·  ★${this.fmt(c.questPoints)}`);
         set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
         set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`);
