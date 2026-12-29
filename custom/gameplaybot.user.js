@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.4
+// @version       0.4.5
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -112,6 +112,7 @@ const GameplayBot = {
     dungeonStartedAt: 0,
     dungeonClearsAtStart: 0,
     travelCooldownUntil: 0,
+    prepDiag: '',              // why gym prep returned null (status line)
 
     deps: {},                 // dependency status for the UI
     depsRetryAt: 0,
@@ -652,7 +653,7 @@ const GameplayBot = {
                 // after the Route 3 kills and the bot drifts onto side
                 // quests (the Route 22 magnet) until the tokens happen
                 // to trickle in from wherever it wanders.
-                const farm = this.findStartableDungeon();
+                const farm = this.findStartableDungeon(dName);
                 if (farm) return { type: 'dungeon', dungeon: farm, farm: true };
             }
             return null;
@@ -679,9 +680,9 @@ const GameplayBot = {
 
     findGymPrepRoute() {
         const gym = this.findUpcomingGym();
-        if (!gym) return null;
+        if (!gym) { this.prepDiag = 'no upcoming gym'; return null; }
         let unlocked = false;
-        try { unlocked = gym.isUnlocked(); } catch (e) { return null; }
+        try { unlocked = gym.isUnlocked(); } catch (e) { this.prepDiag = `${gym.leaderName}: isUnlocked threw`; return null; }
         let goal = null;
         if (!unlocked) {
             goal = this.findGymPrepGoal(gym, 0);
@@ -692,20 +693,44 @@ const GameplayBot = {
             // access town's requirements instead.
             goal = this.findTownPrepGoal(gym, 0);
         }
-        if (!goal) return null;
+        if (!goal) {
+            // Explain the null on the status line: the chain hit a gate
+            // the walker does not action (usually a token-blocked dungeon
+            // with nothing startable to farm).
+            this.prepDiag = `${gym.leaderName} ${unlocked ? 'unreachable' : 'locked'}: chain null${this.prepDiagExtra()}`;
+            return null;
+        }
         goal.via = 'gym-prep';
         if (goal.type === 'dungeon'
             && (this.dungeonRunActive || (Date.now() < this.dungeonCooldownUntil && !goal.farm))) {
             // The chain dungeon just ran (won or failed) and is on
-            // cooldown — grinding anything else beats restarting it every
-            // tick. Prep resumes the dungeon when the cooldown expires.
-            // Token-farm goals (farm: true) are exempt from the cooldown:
-            // they ARE the between-run grinding, and the run-active flag
-            // already paces them.
+            // cooldown. Instead of going goal-less (which lets side quests
+            // and the default grind claim the bot), farm a DIFFERENT
+            // startable dungeon so tokens keep flowing and the chain stays
+            // visibly moving; the cooldown then expires onto the chain
+            // dungeon itself. Token-farm goals are exempt from the cooldown
+            // — they ARE the between-run grinding.
+            const alt = this.dungeonRunActive ? null : this.findStartableDungeon(goal.dungeon);
+            this.prepDiag = `${gym.leaderName}: ${goal.dungeon} on cooldown${alt ? ` → farming ${alt}` : ', nothing to farm'}${this.prepDiagExtra()}`;
+            if (alt) return { type: 'dungeon', dungeon: alt, farm: true, via: 'gym-prep' };
             return null;
         }
+        this.prepDiag = '';
         goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
         return goal;
+    },
+
+    // One-line context appended to prep diagnostics: the gates that decide
+    // whether any dungeon can start at all.
+    prepDiagExtra() {
+        let ticket = '?';
+        try {
+            ticket = App.game.keyItems.hasKeyItem(KeyItemType.Dungeon_ticket) ? 'yes' : 'NO';
+        } catch (e) { /* ignore */ }
+        let startable = 'none';
+        try { startable = this.findStartableDungeon() || 'none'; } catch (e) { /* ignore */ }
+        const cd = Math.max(0, Math.round((this.dungeonCooldownUntil - Date.now()) / 1000));
+        return ` · ticket ${ticket} · tokens ${this.c.tokens} · startable ${startable} · cd ${cd}s`;
     },
 
     // Walk the requirements of the town(s) hosting a gym: gym.town when it
@@ -1019,11 +1044,14 @@ const GameplayBot = {
     // Least-cleared dungeon that can actually START right now (tokens +
     // unlocked + boss). Used by gym prep to farm tokens for a town-ready
     // but unaffordable chain dungeon (e.g. Mt. Moon after the Route 3
-    // kills) so the chain keeps moving instead of drifting.
-    findStartableDungeon() {
+    // kills) so the chain keeps moving instead of drifting. `excludeName`
+    // skips a dungeon (e.g. the chain dungeon itself while it is the one
+    // on cooldown).
+    findStartableDungeon(excludeName) {
         let best = null;
         let bestCleared = Infinity;
         for (const name in dungeonList) {
+            if (name === excludeName) continue;
             const d = dungeonList[name];
             if (!d || typeof d.isUnlocked !== 'function' || !d.isUnlocked()) continue;
             if (d.hasUnlockedBoss && !d.hasUnlockedBoss()) continue;
@@ -1392,6 +1420,7 @@ const GameplayBot = {
         if (this.lastComputeErrorAt && Date.now() - this.lastComputeErrorAt < 15000) {
             goalText += `  ⚠ ${this.lastComputeError}`;   // frozen-goal warning
         }
+        if (this.prepDiag) goalText += `  · prep: ${this.prepDiag}`;
         set('gb-goal', goalText);
         set('gb-quest', this.c.questLine
             ? `${this.c.questLine}${this.c.questText ? `: ${this.c.questText}` : ''}`
