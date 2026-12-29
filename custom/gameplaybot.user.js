@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.3
+// @version       0.3.4
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -30,8 +30,9 @@
  *
  *  The bot decides WHERE to be and WHAT to do, then sets the right toggles:
  *
- *    1. Progression  : grind the best route -> challenge the next beatable gym
- *                      -> beat the Elite Four/Champion -> advance the region.
+ *    1. Progression  : grind the unlock route(s) of the next gym -> challenge
+ *                      it once unlocked and beatable -> beat the Elite
+ *                      Four/Champion -> advance the region.
  *    2. Quests       : follow the active quest line's current quest (route
  *                      grinding, gym challenges, dungeon runs, talking to
  *                      NPCs, capturing a specific Pokémon on its spawn
@@ -378,6 +379,18 @@ const GameplayBot = {
             if (qlg) return qlg;
         }
 
+        // 0.75 Gym prep: the next badge gym may be locked behind route
+        //    kills that bestRoute() would never visit (Misty needs 10
+        //    Route 4 kills while the best route may be elsewhere), and
+        //    after the tutorial no quest line is active — without this the
+        //    bot drifts onto recurring quests and the gym chain stalls.
+        if (this.settings.doGyms) {
+            const prep = this.findGymPrepRoute();
+            if (prep) {
+                return { type: 'route', route: prep.route, region: prep.region, questLine: `Unlock ${prep.gym.leaderName}'s Gym` };
+            }
+        }
+
         // 1. Progression: next unbadged, unlocked, beatable gym
         if (this.settings.doGyms) {
             const gym = this.findNextGym();
@@ -534,6 +547,49 @@ const GameplayBot = {
             if (idx < bestIdx) { bestIdx = idx; best = gym; }
         }
         return best;
+    },
+
+    // Badge already earned? (small guard around the observable)
+    hasBadge(badge) {
+        try { return App.game.badgeCase.hasBadge(badge); } catch (e) { return false; }
+    },
+
+    // The next gym without a badge, in index order — locked or not.
+    findUpcomingGym() {
+        let best = null;
+        let bestIdx = Infinity;
+        for (const townName in GymList) {
+            const gym = GymList[townName];
+            if (!gym) continue;
+            if (this.hasBadge(gym.badgeReward)) continue;           // already earned
+            let idx;
+            try { idx = GameConstants.getGymIndex(gym.town); } catch (e) { idx = Infinity; }
+            if (idx < bestIdx) { bestIdx = idx; best = gym; }
+        }
+        return best;
+    },
+
+    // Gym prep: when the upcoming gym is still LOCKED by route kills,
+    // return its first accessible unlock route so the bot grinds exactly
+    // what the gym needs. Priority 1 handles the challenge once the gym
+    // is unlocked and beatable; this keeps the badge chain moving when
+    // bestRoute() would farm some other route and the unlock kills never
+    // land. Gyms locked by other requirement types return null (the bot
+    // progresses through the normal quest/route goals instead).
+    findGymPrepRoute() {
+        const gym = this.findUpcomingGym();
+        if (!gym) return null;
+        try { if (gym.isUnlocked()) return null; } catch (e) { return null; }
+        const routes = [];
+        for (const r of gym.requirements || []) {
+            if (r && r.constructor && r.constructor.name === 'RouteKillRequirement'
+                && typeof r.isCompleted === 'function' && !r.isCompleted()
+                && MapHelper.accessToRoute(r.route, r.region)) {
+                routes.push(r);
+            }
+        }
+        if (!routes.length) return null;
+        return { gym, route: routes[0].route, region: routes[0].region };
     },
 
     // Gyms are timed battles (GYM_TIME) like trainer fights, not one-shot
@@ -766,9 +822,7 @@ const GameplayBot = {
                 if (!r || !r.constructor) continue;
                 if (r.constructor.name === 'GymBadgeRequirement'
                     && r.option === GameConstants.AchievementOption.less) {
-                    let held = false;
-                    try { held = App.game.badgeCase.hasBadge(r.badge); } catch (e) { held = true; }
-                    if (!held) expirable = true;         // badge not earned yet → clock is ticking
+                    if (!this.hasBadge(r.badge)) expirable = true;   // badge not earned yet → clock is ticking
                 } else if (r.constructor.name === 'RouteKillRequirement' && !r.isCompleted()) {
                     unlockRoutes.push(r);
                 }
