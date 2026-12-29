@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.3.4
+// @version       0.3.5
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -380,15 +380,14 @@ const GameplayBot = {
         }
 
         // 0.75 Gym prep: the next badge gym may be locked behind route
-        //    kills that bestRoute() would never visit (Misty needs 10
-        //    Route 4 kills while the best route may be elsewhere), and
-        //    after the tutorial no quest line is active — without this the
-        //    bot drifts onto recurring quests and the gym chain stalls.
+        //    kills that bestRoute() would never visit, on routes that are
+        //    themselves still locked (Route 4 needs Route 3 kills and a
+        //    Mt. Moon clear before Misty's Route 4 kills can exist). Walk
+        //    the whole unlock chain so gym progression never drifts onto
+        //    recurring quests.
         if (this.settings.doGyms) {
             const prep = this.findGymPrepRoute();
-            if (prep) {
-                return { type: 'route', route: prep.route, region: prep.region, questLine: `Unlock ${prep.gym.leaderName}'s Gym` };
-            }
+            if (prep) return prep;
         }
 
         // 1. Progression: next unbadged, unlocked, beatable gym
@@ -569,27 +568,50 @@ const GameplayBot = {
         return best;
     },
 
-    // Gym prep: when the upcoming gym is still LOCKED by route kills,
-    // return its first accessible unlock route so the bot grinds exactly
-    // what the gym needs. Priority 1 handles the challenge once the gym
-    // is unlocked and beatable; this keeps the badge chain moving when
-    // bestRoute() would farm some other route and the unlock kills never
-    // land. Gyms locked by other requirement types return null (the bot
-    // progresses through the normal quest/route goals instead).
+    // Gym prep: resolve the upcoming gym's unlock chain into an actionable
+    // goal. A gym can be locked behind route kills on a route that is
+    // itself still locked (Route 4 needs 10 Route 3 kills AND a Mt. Moon
+    // clear before Misty's Route 4 kills even exist), so walk the
+    // requirement tree: unmet route kills on an accessible route -> grind
+    // it; a still-locked route -> recurse into its requirements; a
+    // dungeon clear -> run that dungeon. Gyms locked by anything else
+    // (badges, developments, ...) return null and the bot falls through
+    // to the normal quest/route goals.
+    findGymPrepGoal(obj, depth) {
+        if (!obj || depth > 3) return null;
+        for (const r of obj.requirements || []) {
+            if (!r || !r.constructor) continue;
+            if (r.constructor.name === 'RouteKillRequirement'
+                && typeof r.isCompleted === 'function' && !r.isCompleted()) {
+                if (MapHelper.accessToRoute(r.route, r.region)) {
+                    return { type: 'route', route: r.route, region: r.region };
+                }
+                let route = null;
+                try { route = Routes.getRoute(r.region, r.route); } catch (e) { /* ignore */ }
+                const sub = this.findGymPrepGoal(route, depth + 1);
+                if (sub) return sub;
+            } else if (r.constructor.name === 'ClearDungeonRequirement'
+                && typeof r.isCompleted === 'function' && !r.isCompleted()) {
+                let dName = null;
+                try { dName = GameConstants.RegionDungeons.flat()[r.dungeonIndex]; } catch (e) { /* ignore */ }
+                if (dName && dungeonList[dName]) {
+                    try {
+                        if (DungeonRunner.canStartDungeon(dungeonList[dName])) return { type: 'dungeon', dungeon: dName };
+                    } catch (e) { /* ignore */ }
+                }
+            }
+        }
+        return null;
+    },
+
     findGymPrepRoute() {
         const gym = this.findUpcomingGym();
         if (!gym) return null;
         try { if (gym.isUnlocked()) return null; } catch (e) { return null; }
-        const routes = [];
-        for (const r of gym.requirements || []) {
-            if (r && r.constructor && r.constructor.name === 'RouteKillRequirement'
-                && typeof r.isCompleted === 'function' && !r.isCompleted()
-                && MapHelper.accessToRoute(r.route, r.region)) {
-                routes.push(r);
-            }
-        }
-        if (!routes.length) return null;
-        return { gym, route: routes[0].route, region: routes[0].region };
+        const goal = this.findGymPrepGoal(gym, 0);
+        if (!goal) return null;
+        goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
+        return goal;
     },
 
     // Gyms are timed battles (GYM_TIME) like trainer fights, not one-shot
