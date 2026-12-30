@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.8
+// @version       0.4.9
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -111,6 +111,8 @@ const GameplayBot = {
     dungeonRetryUntil: 0,       // pacing after a start that never took
     chainRetryUntil: 0,         // short pacing after a LOST chain run (losses retry soon; wins move the chain on)
     dungeonRunChain: false,     // the in-flight run belongs to the gym chain (vs. an optional run)
+    dungeonFails: {},           // consecutive failed/never-started runs per dungeon
+    dungeonSkipUntil: {},       // a dungeon that keeps failing is skipped for a while
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
     dungeonStartedAt: 0,
@@ -443,7 +445,7 @@ const GameplayBot = {
                     if (DungeonRunner.canStartDungeon(dungeonList[d])) {
                         const reserve = this.nextChainDungeonReserve();
                         if (this.c.tokens - reserve >= dungeonList[d].tokenCost) {
-                            return { type: 'dungeon', dungeon: d };
+                            return { type: 'dungeon', dungeon: d, via: 'optional' };
                         }
                     }
                 } catch (e) { /* ignore */ }
@@ -483,7 +485,37 @@ const GameplayBot = {
 
             case 'dungeon': {
                 const dName = goal.dungeon;
-                if (!dName || !dungeonList[dName]) { this.goal = { type: 'route', route: this.bestRoute(), region: this.c.region }; break; }
+                if (!dName || !dungeonList[dName]) {
+                    if (gs === GameConstants.GameState.dungeon) {
+                        // The game is in a dungeon the bot is NOT tracking
+                        // (manual entry, lost state after a restart, EAC
+                        // self-start). Adopt it as the active run — or,
+                        // when there is nothing to adopt, force the exit
+                        // so the bot can never wedge in here.
+                        let tn = null;
+                        try { tn = player.town && player.town.dungeon && player.town.dungeon.name; } catch (e) { /* ignore */ }
+                        if (tn && dungeonList[tn]) {
+                            this.activeDungeonName = tn;
+                            this.dungeonRunActive = true;
+                            this.dungeonEntered = true;
+                            this.dungeonStartedAt = Date.now();
+                            try { this.dungeonClearsAtStart = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(tn)](); } catch (e) { this.dungeonClearsAtStart = 0; }
+                            this.logAction(`Adopted untracked ${tn} run`);
+                            this.setAutoClick(true);
+                            break;
+                        }
+                        if (Date.now() >= (this.dungeonExitAt || 0)) {
+                            this.dungeonExitAt = Date.now() + 5 * GameConstants.SECOND;
+                            try {
+                                DungeonRunner.returnToTown();
+                                this.logAction('Left an untracked dungeon');
+                            } catch (e) { this.logError(e, 'dungeonExit'); }
+                        }
+                        break;
+                    }
+                    this.goal = { type: 'route', route: this.bestRoute(), region: this.c.region };
+                    break;
+                }
                 if (gs === GameConstants.GameState.dungeon) {
                     this.setAutoClick(true);
                     if (!this.c.guidesHired) this.setAutoDungeon(true);  // let EAC explore
@@ -659,7 +691,10 @@ const GameplayBot = {
             try { dName = GameConstants.RegionDungeons.flat()[r.dungeonIndex]; } catch (e) { /* ignore */ }
             if (dName && dungeonList[dName]) {
                 try {
-                    if (DungeonRunner.canStartDungeon(dungeonList[dName])) return { type: 'dungeon', dungeon: dName };
+                    if (DungeonRunner.canStartDungeon(dungeonList[dName])
+                        && Date.now() >= (this.dungeonSkipUntil[dName] || 0)) {
+                        return { type: 'dungeon', dungeon: dName };
+                    }
                 } catch (e) { /* ignore */ }
                 // Not startable yet — the dungeon's own town may be
                 // locked (Rock Tunnel needs 10 Route 10 kills + Cascade).
@@ -934,7 +969,15 @@ const GameplayBot = {
             case 'TalkToNPCQuest': {
                 if (q.npc) {
                     const town = this.findNpcTown(q.npc);
-                    if (town) return { type: 'talkNPC', npc: q.npc, town };
+                    if (town) {
+                        if (MapHelper.accessToTown(town)) return { type: 'talkNPC', npc: q.npc, town };
+                        // The town is not reachable yet: walk its
+                        // requirements so the chain stays actionable
+                        // instead of wedging on a goal that can never
+                        // execute (the Game Corner / Rock Tunnel stalls).
+                        const prep = this.prepGoalFromTownName(town, 0, new Set());
+                        if (prep) return prep;
+                    }
                 }
                 return null;
             }
@@ -1060,6 +1103,7 @@ const GameplayBot = {
         let best = null;
         let bestCleared = Infinity;
         for (const name of candidates) {
+            if (Date.now() < (this.dungeonSkipUntil[name] || 0)) continue;   // repeatedly failing — skip
             let cleared = 0;
             try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(name)](); } catch (e) { cleared = 0; }
             if (cleared < bestCleared) { bestCleared = cleared; best = name; }
@@ -1245,6 +1289,7 @@ const GameplayBot = {
             this.activeDungeonName = null;
             this.dungeonRetryUntil = now + 15 * GameConstants.SECOND;
             this.setAutoDungeon(false);
+            this.noteDungeonFail(dName);
             this.prepDiag = `${dName} start never took (game state stayed out of the dungeon) — retrying`;
             this.logAction(`${dName} never started — retrying in 15s`);
             return;
@@ -1258,9 +1303,12 @@ const GameplayBot = {
         this.setAutoDungeon(false);
         if (cleared > this.dungeonClearsAtStart) {
             this.chainRetryUntil = 0;   // chain continues: next link runs when affordable
+            this.dungeonFails[dName] = 0;
+            delete this.dungeonSkipUntil[dName];
             this.notify('success', 'Dungeon cleared', `Completed <b>${dName}</b> — ${cleared} clear${cleared === 1 ? '' : 's'} so far.`);
             this.logAction(`Cleared ${dName} dungeon (${cleared} total)`);
         } else {
+            this.noteDungeonFail(dName);
             if (this.dungeonRunChain) {
                 // Lost a CHAIN run: retry soon (30s pacing) instead of
                 // charging the long optional-run cooldown — the chain
@@ -1271,6 +1319,21 @@ const GameplayBot = {
                 this.logAction(`${dName} run failed — retrying after cooldown`);
             }
             this.notify('warning', 'Dungeon failed', `Could not complete <b>${dName}</b> — grinding before the next attempt.`);
+        }
+    },
+
+    // Record a failed (or never-started) dungeon run. After 2 consecutive
+    // failures the dungeon is SKIPPED for 10 minutes so a stubborn one
+    // (stuck pathfinding, unwinnable boss) can't loop the bot forever —
+    // the Rock Tunnel / Rocket Game Corner wedges. Any clear resets it.
+    noteDungeonFail(dName) {
+        if (!dName) return;
+        const fails = (this.dungeonFails[dName] || 0) + 1;
+        this.dungeonFails[dName] = fails;
+        if (fails >= 2) {
+            this.dungeonSkipUntil[dName] = Date.now() + 10 * 60 * GameConstants.SECOND;
+            this.notify('warning', 'Dungeon skipped', `<b>${dName}</b> failed ${fails} times — skipping it for 10 minutes and doing something else.`);
+            this.logAction(`${dName} failed ${fails}× — skipped for 10 min`);
         }
     },
 
