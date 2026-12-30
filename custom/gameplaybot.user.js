@@ -2,10 +2,10 @@
 // @name          [Pokeclicker] Gameplay Bot
 // @namespace     Pokeclicker Scripts
 // @author        mithrila
-// @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
+// @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus, EV gains), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.18
+// @version       0.5.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -19,7 +19,7 @@
 // ==/UserScript==
 
 /* ============================================================================
- *  GAMEPLAY BOT  (Phase 1 — MVP core loop)
+ *  GAMEPLAY BOT  (Phase 2 — core loop + activity orchestration)
  * ----------------------------------------------------------------------------
  *  The bot is the decision-maker. It does NOT re-implement clicking, gym
  *  battles, or dungeon pathfinding — those are delegated to the existing
@@ -51,6 +51,19 @@
  *                      EVs, Pokédex and quests) and assign balls to every
  *                      catch filter so no defeated Pokémon goes uncaptured.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
+ *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
+ *                      same way EAC/AQC are orchestrated (the bot's setting
+ *                      is the master switch; the desktop loads scripts by
+ *                      their localStorage flag, so changes apply on the
+ *                      next restart): Simple Auto Farmer, Enhanced Auto
+ *                      Mine, Enhanced Auto Hatchery, Auto Battle Frontier,
+ *                      Auto Safari Zone, Perky Pokerus Pandemic, Omega
+ *                      Protein Gains. Each script's own automation toggles
+ *                      are force-synced once per session so the loops run;
+ *                      manual button changes survive the session. Their
+ *                      states are surfaced on the status overlay, and the
+ *                      frontier/safari game states are handled by those
+ *                      scripts (best-effort clicking otherwise).
  *
  *  A ~1s decision tick evaluates a priority-ordered goal and executes it
  *  idempotently. A small status overlay + a Scripts settings tab are provided.
@@ -58,7 +71,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.4.18';
+const GAMEPLAYBOT_VERSION = '0.5.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -75,6 +88,15 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     ballKeep: 1000,        // minimum Poké Balls to keep
     ballBatch: 1000,       // how many to buy per restock
     pokedexFirst: true,    // hunt missing regional dex Pokémon before traveling
+    // P2 — activity orchestration (master switches for the existing
+    // activity scripts; see GAMEPLAYBOT_ACTIVITIES)
+    doFarm: true,          // Simple Auto Farmer: plant/harvest/replant
+    doMine: true,          // Enhanced Auto Mine: mine + auto-sell treasure
+    doHatchery: true,      // Enhanced Auto Hatchery: eggs/breeding/PKRS mode
+    doFrontier: true,      // Auto Battle Frontier
+    doSafari: true,        // Auto Safari Zone
+    doPokerus: true,       // Perky Pokerus Pandemic: Pokérus spreads from any contagious egg
+    doProteinGains: true,  // Omega Protein Gains: uncapped Protein/Calcium, raised Carbos cap
 };
 
 const GAMEPLAYBOT_SETTING_DEFS = [
@@ -92,6 +114,37 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
     { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
     { key: 'pokedexFirst',    label: 'Pokédex first (hunt missing before travel)', type: 'bool' },
+    { key: 'doFarm',          label: 'Farm automation (Simple Auto Farmer)',        type: 'bool' },
+    { key: 'doMine',          label: 'Mine automation (Enhanced Auto Mine)',        type: 'bool' },
+    { key: 'doHatchery',      label: 'Hatchery automation (Enhanced Auto Hatchery)', type: 'bool' },
+    { key: 'doFrontier',      label: 'Battle Frontier (Auto Battle Frontier)',      type: 'bool' },
+    { key: 'doSafari',        label: 'Safari Zone (Auto Safari Zone)',              type: 'bool' },
+    { key: 'doPokerus',       label: 'Pokérus spreading (Perky Pokerus Pandemic)',  type: 'bool' },
+    { key: 'doProteinGains',  label: 'Uncapped EV gains (Omega Protein Gains)',     type: 'bool' },
+];
+
+// P2 activity orchestration table: bot setting -> existing activity script.
+// The setting is the master switch (same enable pattern as EAC/AQC: the
+// desktop loads scripts by their localStorage flag at startup, so flag
+// changes apply on the next restart). `toggles` are the script's own
+// automation switches — force-synced ONCE per session (they're read at
+// init, so a change also needs a restart) so the loops actually run;
+// manual button changes survive the session, and the bot re-syncs after
+// a restart. `defaults` seed a value only when absent — never fighting
+// the user's pick (autoPlantSelected: BerryType index, 0 = Cheri, the
+// game's default berry).
+const GAMEPLAYBOT_ACTIVITIES = [
+    { key: 'doFarm',         script: 'simpleautofarmer',     label: 'Farm',
+        toggles: [['autoPlantState', true], ['autoHarvestState', true], ['autoReplantState', true]],
+        defaults: [['autoPlantSelected', 0]] },
+    { key: 'doMine',         script: 'enhancedautomine',     label: 'Mine',
+        toggles: [['autoMineState', true], ['autoSellTreasure', true]] },
+    { key: 'doHatchery',     script: 'enhancedautohatchery', label: 'Hatchery',
+        toggles: [['autoHatchState', true], ['pokerusModeState', true]] },
+    { key: 'doFrontier',     script: 'autobattlefrontier',   label: 'Frontier' },
+    { key: 'doSafari',       script: 'autosafarizone',       label: 'Safari' },
+    { key: 'doPokerus',      script: 'perkypokeruspandemic', label: 'PKRS' },
+    { key: 'doProteinGains', script: 'omegaproteingains',    label: 'EV' },
 ];
 
 /* --------------------------------------------------------------------- bot */
@@ -137,6 +190,7 @@ const GameplayBot = {
     dungeonSpawnCacheAt: 0,
 
     deps: {},                 // dependency status for the UI
+    activityApplied: {},      // activity script -> toggles force-synced this session
     depsRetryAt: 0,
     restartPending: false,
 
@@ -249,7 +303,12 @@ const GameplayBot = {
                 return;
             }
             if (gs === GameConstants.GameState.battleFrontier || gs === GameConstants.GameState.safari) {
-                this.updateStatus(gs, 'activity (other script)');
+                // The activity scripts run these states themselves; without
+                // one enabled, best-effort: keep EAC clicking so the run
+                // still moves instead of stalling on the bot's return.
+                const actScript = gs === GameConstants.GameState.battleFrontier ? 'autobattlefrontier' : 'autosafarizone';
+                if (localStorage.getItem(actScript) !== 'true') this.setAutoClick(true);
+                this.updateStatus(gs, 'activity');
                 return;
             }
 
@@ -363,6 +422,33 @@ const GameplayBot = {
         if (!aqcEnabled) {
             localStorage.setItem('autoquestcompleter', 'true');
             needsRestart = true;
+        }
+
+        // Activity scripts (P2) — the bot's settings are the master
+        // switches. Flag changes and toggle syncs apply on the next
+        // restart (scripts read their state at init).
+        for (const act of GAMEPLAYBOT_ACTIVITIES) {
+            const on = !!this.settings[act.key];
+            const enabled = localStorage.getItem(act.script) === 'true';
+            deps[act.script] = on;
+            if (on !== enabled) {
+                localStorage.setItem(act.script, String(on));
+                needsRestart = true;
+            }
+            // Force the script's own automation switches ONCE per session
+            // so the loops actually run; afterwards the user's manual
+            // button changes win until the next restart.
+            if (on && !this.activityApplied[act.script]) {
+                this.activityApplied[act.script] = true;
+                let wrote = false;
+                for (const [k, v] of act.toggles || []) {
+                    if (localStorage.getItem(k) !== String(v)) { localStorage.setItem(k, String(v)); wrote = true; }
+                }
+                for (const [k, v] of act.defaults || []) {
+                    if (localStorage.getItem(k) == null) { localStorage.setItem(k, String(v)); wrote = true; }
+                }
+                if (wrote) needsRestart = true;
+            }
         }
 
         this.deps = deps;
@@ -1892,6 +1978,13 @@ const GameplayBot = {
             : (c.town ? `Town: ${c.town}` : this.regionName(c.region)));
         set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}  ·  ★${this.fmt(c.questPoints)}`);
         set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
+        try {
+            // Activity script states: ✓ enabled (bot's master switch on
+            // and the script's flag set), · off.
+            set('gb-acts', GAMEPLAYBOT_ACTIVITIES
+                .map((a) => `${a.label} ${localStorage.getItem(a.script) === 'true' ? '✓' : '·'}`)
+                .join(' · '));
+        } catch (e) { /* ignore */ }
         set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`
             + (this.logbookDiag ? `  ·  log ✗ ${String(this.logbookDiag).slice(0, 44)}`
                 : this.logbookMarkerAt ? '  ·  log ✓' : '  ·  log …'));
@@ -1999,6 +2092,7 @@ const GameplayBot = {
             `<div id="gb-where"></div>` +
             `<div id="gb-stats"></div>` +
             `<div id="gb-res"></div>` +
+            `<div id="gb-acts" style="color:#aaa;"></div>` +
             `<div id="gb-deps" style="color:#aaa;"></div>` +
             `<div id="gb-log" style="margin-top:3px;border-top:1px dashed #555;padding-top:3px;color:#bbb;max-height:90px;overflow:auto;"></div>`;
 
