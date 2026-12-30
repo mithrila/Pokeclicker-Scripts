@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.10
+// @version       0.4.11
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -717,30 +717,7 @@ const GameplayBot = {
             && typeof r.isCompleted === 'function' && !r.isCompleted()) {
             let dName = null;
             try { dName = GameConstants.RegionDungeons.flat()[r.dungeonIndex]; } catch (e) { /* ignore */ }
-            if (dName && dungeonList[dName]) {
-                try {
-                    if (DungeonRunner.canStartDungeon(dungeonList[dName])
-                        && Date.now() >= (this.dungeonSkipUntil[dName] || 0)) {
-                        return { type: 'dungeon', dungeon: dName };
-                    }
-                } catch (e) { /* ignore */ }
-                // Not startable yet — the dungeon's own town may be
-                // locked (Rock Tunnel needs 10 Route 10 kills + Cascade).
-                // Walk the town's requirements so the chain stays
-                // actionable instead of silently dropping the goal.
-                const townGoal = this.prepGoalFromTownName(dName, depth, visited);
-                if (townGoal) return townGoal;
-                // Town requirements are met — what's missing is TOKENS
-                // (canStartDungeon = tokens + unlocked + boss). Captures
-                // are the token source (each capture pays
-                // routeDungeonTokens), so grind the best route: every
-                // defeat is a capture attempt. Running dungeons here
-                // would only SPEND the tokens we are saving up for.
-                let cost = 0;
-                try { cost = dungeonList[dName].tokenCost; } catch (e) { /* ignore */ }
-                return { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true, chainDungeon: dName, chainCost: cost };
-            }
-            return null;
+            return this.dungeonGoalFor(dName, depth, visited);
         }
         if (cname === 'TemporaryBattleRequirement') {
             const b = (typeof TemporaryBattleList !== 'undefined') ? TemporaryBattleList[r.battleName] : null;
@@ -964,11 +941,10 @@ const GameplayBot = {
 
             case 'DefeatDungeonQuest':
             case 'DefeatDungeonBossQuest': {
-                if (q.dungeon && dungeonList[q.dungeon]) {
-                    try {
-                        if (DungeonRunner.canStartDungeon(dungeonList[q.dungeon])) return { type: 'dungeon', dungeon: q.dungeon };
-                    } catch (e) { /* ignore */ }
-                }
+                // Full chain-walk: locked town requirements (Berry Forest's
+                // 29 Route 29 kills) become grind goals instead of drift.
+                const g = this.dungeonGoalFor(q.dungeon);
+                if (g) return g;
                 return null;
             }
 
@@ -1110,6 +1086,30 @@ const GameplayBot = {
             }
         }
         return null;
+    },
+
+    // Shared dungeon targeting: start the dungeon when possible; otherwise
+    // WALK ITS TOWN'S REQUIREMENTS so the chain stays actionable — Berry
+    // Forest (Bill's Errand) needs 29 Route 29 kills in the Sevii
+    // subregion, and a quest goal that only fires when the dungeon is
+    // already startable used to fall through and let the bot drift. When
+    // the town is ready but tokens are short, grind a route (captures
+    // earn tokens). Used by quest goals and the gym-prep walker alike.
+    dungeonGoalFor(dName, depth, visited) {
+        if (!dName || !dungeonList[dName]) return null;
+        try {
+            if (DungeonRunner.canStartDungeon(dungeonList[dName])
+                && Date.now() >= (this.dungeonSkipUntil[dName] || 0)) {
+                return { type: 'dungeon', dungeon: dName };
+            }
+        } catch (e) { /* ignore */ }
+        const townGoal = this.prepGoalFromTownName(dName, depth || 0, visited || new Set());
+        if (townGoal) return townGoal;
+        // Town ready — the missing piece is tokens (or a failed-run skip):
+        // grind the best route; every capture pays tokens.
+        let cost = 0;
+        try { cost = dungeonList[dName].tokenCost; } catch (e) { /* ignore */ }
+        return { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true, chainDungeon: dName, chainCost: cost };
     },
 
     // Progression-aware dungeon pick: run the LEAST-cleared unlocked
