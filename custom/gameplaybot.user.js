@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.5.1
+// @version       0.5.2
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -60,8 +60,12 @@
  *                      Auto Safari Zone, Perky Pokerus Pandemic. Each
  *                      script's own automation toggles
  *                      are force-synced once per session so the loops run;
- *                      manual button changes survive the session. Their
- *                      states are surfaced on the status overlay, and the
+ *                      manual button changes survive the session. Flags
+ *                      and toggles are ALSO pre-synced at the bot's own
+ *                      injection time, so scripts the desktop processes
+ *                      after the bot start in the same launch; the overlay
+ *                      marks pending ones ↻ (flag set, restart pending).
+ *                      Their states are surfaced on the status overlay, and the
  *                      frontier/safari game states are handled by those
  *                      scripts (best-effort clicking otherwise).
  *
@@ -71,7 +75,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.5.1';
+const GAMEPLAYBOT_VERSION = '0.5.2';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -432,6 +436,13 @@ const GameplayBot = {
                 localStorage.setItem(act.script, String(on));
                 needsRestart = true;
             }
+            // Enabled but not injected this session (flag set after the
+            // desktop processed the file, or toggled via the desktop's
+            // Scripts settings) -> the restart picks it up. Same pattern
+            // as EAC's "enabled but not present" branch.
+            if (App.isUsingClient && enabled && !this.activityLoaded(act.script)) {
+                needsRestart = true;
+            }
             // Force the script's own automation switches ONCE per session
             // so the loops actually run; afterwards the user's manual
             // button changes win until the next restart.
@@ -469,6 +480,21 @@ const GameplayBot = {
                 'Enabled a missing dependency script. <b>Restart the app</b> to activate it ' +
                 '(the bot works in a limited mode until then).');
         }
+    },
+
+    // Was an activity script actually injected this session? The desktop
+    // app registers every loadEpheniaScript script in epheniaScriptInitializers;
+    // autobattlefrontier skips that loader (it inits on document.ready),
+    // so probe its DOM artifact instead. A flag without a loaded script
+    // means the desktop processed the file before the flag was set —
+    // the next restart picks it up.
+    activityLoaded(script) {
+        if (script === 'autobattlefrontier') {
+            return document.getElementById('battle-front-cont') !== null;
+        }
+        const windowObject = !App.isUsingClient && typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+        const inits = windowObject.epheniaScriptInitializers;
+        return !!(inits && inits[script] !== undefined);
     },
 
     /* ================================================ goal engine ======== */
@@ -1989,10 +2015,13 @@ const GameplayBot = {
         set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}  ·  ★${this.fmt(c.questPoints)}`);
         set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
         try {
-            // Activity script states: ✓ enabled (bot's master switch on
-            // and the script's flag set), · off.
+            // Activity script states: ✓ enabled AND injected this session,
+            // ↻ flag set but not injected yet (restart picks it up), · off.
             set('gb-acts', GAMEPLAYBOT_ACTIVITIES
-                .map((a) => `${a.label} ${localStorage.getItem(a.script) === 'true' ? '✓' : '·'}`)
+                .map((a) => {
+                    if (localStorage.getItem(a.script) !== 'true') return `${a.label} ·`;
+                    return `${a.label} ${this.activityLoaded(a.script) ? '✓' : (App.isUsingClient ? '↻' : '·')}`;
+                })
                 .join(' · '));
         } catch (e) { /* ignore */ }
         set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`
@@ -2309,5 +2338,25 @@ function initGameplayBot() {
 
 /* Boot: run in the desktop client only when enabled, always under userscript managers */
 if (!App.isUsingClient || localStorage.getItem('gameplaybot') === 'true') {
+    // v0.5.2: pre-sync activity flags/toggles at OUR injection time. The
+    // desktop app injects each script only if its localStorage flag is
+    // already 'true', and it processes files before we register (root
+    // scripts first, then custom/ alphabetically) — writing now lets every
+    // script processed after us start in THIS launch instead of waiting
+    // for a restart. ensureDependencies keeps everything in sync afterwards.
+    try {
+        for (const act of GAMEPLAYBOT_ACTIVITIES) {
+            const on = loadSetting('gameplaybot_' + act.key, GAMEPLAYBOT_SETTINGS_DEFAULTS[act.key]);
+            const desired = on ? 'true' : 'false';
+            if (localStorage.getItem(act.script) !== desired) localStorage.setItem(act.script, desired);
+            if (!on) continue;
+            for (const [k, v] of act.toggles || []) {
+                if (localStorage.getItem(k) !== String(v)) localStorage.setItem(k, String(v));
+            }
+            for (const [k, v] of act.defaults || []) {
+                if (localStorage.getItem(k) == null) localStorage.setItem(k, String(v));
+            }
+        }
+    } catch (e) { console.error('gameplaybot: activity pre-sync failed', e); }
     loadEpheniaScript('gameplaybot', initGameplayBot);
 }
