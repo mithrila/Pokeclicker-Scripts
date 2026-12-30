@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.5
+// @version       0.4.6
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -647,14 +647,12 @@ const GameplayBot = {
                 const townGoal = this.prepGoalFromTownName(dName, depth, visited);
                 if (townGoal) return townGoal;
                 // Town requirements are met — what's missing is TOKENS
-                // (canStartDungeon = tokens + unlocked + boss). Farm them
-                // in the cheapest startable dungeon instead of dropping
-                // the link: without this the chain dies at, e.g., Mt. Moon
-                // after the Route 3 kills and the bot drifts onto side
-                // quests (the Route 22 magnet) until the tokens happen
-                // to trickle in from wherever it wanders.
-                const farm = this.findStartableDungeon(dName);
-                if (farm) return { type: 'dungeon', dungeon: farm, farm: true };
+                // (canStartDungeon = tokens + unlocked + boss). Captures
+                // are the token source (each capture pays
+                // routeDungeonTokens), so grind the best route: every
+                // defeat is a capture attempt. Running dungeons here
+                // would only SPEND the tokens we are saving up for.
+                return { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true };
             }
             return null;
         }
@@ -702,20 +700,21 @@ const GameplayBot = {
         }
         goal.via = 'gym-prep';
         if (goal.type === 'dungeon'
-            && (this.dungeonRunActive || (Date.now() < this.dungeonCooldownUntil && !goal.farm))) {
+            && (this.dungeonRunActive || Date.now() < this.dungeonCooldownUntil)) {
             // The chain dungeon just ran (won or failed) and is on
-            // cooldown. Instead of going goal-less (which lets side quests
-            // and the default grind claim the bot), farm a DIFFERENT
-            // startable dungeon so tokens keep flowing and the chain stays
-            // visibly moving; the cooldown then expires onto the chain
-            // dungeon itself. Token-farm goals are exempt from the cooldown
-            // — they ARE the between-run grinding.
-            const alt = this.dungeonRunActive ? null : this.findStartableDungeon(goal.dungeon);
-            this.prepDiag = `${gym.leaderName}: ${goal.dungeon} on cooldown${alt ? ` → farming ${alt}` : ', nothing to farm'}${this.prepDiagExtra()}`;
-            if (alt) return { type: 'dungeon', dungeon: alt, farm: true, via: 'gym-prep' };
-            return null;
+            // cooldown — grind a route instead (catches earn tokens)
+            // rather than restart it every tick or burn tokens on another
+            // dungeon. Prep resumes the dungeon when the cooldown ends.
+            const dName = goal.dungeon;
+            goal = { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true };
+            goal.via = 'gym-prep';
+            goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
+            this.prepDiag = `${gym.leaderName}: ${dName} on cooldown — grinding for tokens`;
+            return goal;
         }
-        this.prepDiag = '';
+        this.prepDiag = goal.tokenFarm
+            ? `${gym.leaderName}: tokens ${this.c.tokens} — catching on the route pays`
+            : '';
         goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
         return goal;
     },
@@ -1042,11 +1041,9 @@ const GameplayBot = {
     },
 
     // Least-cleared dungeon that can actually START right now (tokens +
-    // unlocked + boss). Used by gym prep to farm tokens for a town-ready
-    // but unaffordable chain dungeon (e.g. Mt. Moon after the Route 3
-    // kills) so the chain keeps moving instead of drifting. `excludeName`
-    // skips a dungeon (e.g. the chain dungeon itself while it is the one
-    // on cooldown).
+    // unlocked + boss). Diagnostics only — shown on the prep status line.
+    // Tokens are EARNED by catching on routes, not by running dungeons
+    // (a run spends them), so prep never farms dungeons for goals.
     findStartableDungeon(excludeName) {
         let best = null;
         let bestCleared = Infinity;
