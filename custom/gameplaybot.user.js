@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.7
+// @version       0.4.8
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -109,6 +109,8 @@ const GameplayBot = {
     dungeonRunActive: false,
     dungeonEntered: false,      // a run counts only once gs === dungeon was seen
     dungeonRetryUntil: 0,       // pacing after a start that never took
+    chainRetryUntil: 0,         // short pacing after a LOST chain run (losses retry soon; wins move the chain on)
+    dungeonRunChain: false,     // the in-flight run belongs to the gym chain (vs. an optional run)
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
     dungeonStartedAt: 0,
@@ -429,12 +431,21 @@ const GameplayBot = {
             if (qg) return qg;
         }
 
-        // 4. Optional dungeon on cooldown (tokens available)
+        // 4. Optional dungeon — only spends SURPLUS tokens: the next
+        // chain dungeon's entry cost is reserved, so optional runs never
+        // eat the tokens the gym chain needs next (the old behaviour was
+        // re-running the least-cleared dungeon every interval and draining
+        // the wallet dry while the chain waited).
         if (this.settings.doDungeons && !this.dungeonRunActive && now >= this.dungeonCooldownUntil) {
             const d = this.findDungeon();
             if (d) {
                 try {
-                    if (DungeonRunner.canStartDungeon(dungeonList[d])) return { type: 'dungeon', dungeon: d };
+                    if (DungeonRunner.canStartDungeon(dungeonList[d])) {
+                        const reserve = this.nextChainDungeonReserve();
+                        if (this.c.tokens - reserve >= dungeonList[d].tokenCost) {
+                            return { type: 'dungeon', dungeon: d };
+                        }
+                    }
                 } catch (e) { /* ignore */ }
             }
         }
@@ -662,7 +673,9 @@ const GameplayBot = {
                 // routeDungeonTokens), so grind the best route: every
                 // defeat is a capture attempt. Running dungeons here
                 // would only SPEND the tokens we are saving up for.
-                return { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true };
+                let cost = 0;
+                try { cost = dungeonList[dName].tokenCost; } catch (e) { /* ignore */ }
+                return { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true, chainDungeon: dName, chainCost: cost };
             }
             return null;
         }
@@ -710,21 +723,24 @@ const GameplayBot = {
         }
         goal.via = 'gym-prep';
         if (goal.type === 'dungeon'
-            && (this.dungeonRunActive || Date.now() < this.dungeonCooldownUntil)) {
-            // The chain dungeon just ran (won or failed) and is on
-            // cooldown — grind a route instead (catches earn tokens)
-            // rather than restart it every tick or burn tokens on another
-            // dungeon. Prep resumes the dungeon when the cooldown ends.
+            && (this.dungeonRunActive || Date.now() < (this.chainRetryUntil || 0))) {
+            // A run is in progress, or the last one just failed and is on
+            // short retry pacing — grind a route (catches earn tokens)
+            // instead of restarting every tick. The moment the dungeon is
+            // affordable and the pacing window is over, prep runs it: no
+            // minutes-long cooldowns between chain runs.
             const dName = goal.dungeon;
-            const cdLeft = Math.max(0, Math.round((this.dungeonCooldownUntil - Date.now()) / 1000));
-            goal = { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true };
+            const waitLeft = Math.max(0, Math.round(((this.chainRetryUntil || 0) - Date.now()) / 1000));
+            let cost = 0;
+            try { cost = dungeonList[dName].tokenCost; } catch (e) { /* ignore */ }
+            goal = { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true, chainDungeon: dName, chainCost: cost };
             goal.via = 'gym-prep';
             goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
-            this.prepDiag = `${gym.leaderName}: ${dName} gated (run ${this.dungeonRunActive ? 'on' : 'off'}, cd ${cdLeft}s) — grinding for tokens`;
+            this.prepDiag = `${gym.leaderName}: ${dName} gated (run ${this.dungeonRunActive ? 'on' : 'off'}, retry ${waitLeft}s) — grinding for tokens (${cost})`;
             return goal;
         }
         this.prepDiag = goal.tokenFarm
-            ? `${gym.leaderName}: tokens ${this.c.tokens} — catching on the route pays`
+            ? `${gym.leaderName}: tokens ${this.c.tokens}/${goal.chainCost || '?'} for ${goal.chainDungeon || 'the chain dungeon'} — catching pays`
             : '';
         goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
         return goal;
@@ -1051,6 +1067,25 @@ const GameplayBot = {
         return best;
     },
 
+    // Tokens the gym chain will need for its next dungeon entry (0 when
+    // the chain is unlocked, has no dungeon in view, or the lookup fails).
+    // Optional dungeon runs may only spend what is ABOVE this reserve.
+    nextChainDungeonReserve() {
+        try {
+            const gym = this.findUpcomingGym();
+            if (!gym) return 0;
+            let unlocked = false;
+            try { unlocked = gym.isUnlocked(); } catch (e) { return 0; }
+            if (unlocked && this.gymAccessTown(gym)) return 0;
+            const goal = this.findGymPrepGoal(gym, 0) || this.findTownPrepGoal(gym, 0);
+            const dName = goal
+                ? (goal.type === 'dungeon' ? goal.dungeon : goal.chainDungeon || null)
+                : null;
+            if (!dName || !dungeonList[dName]) return 0;
+            return dungeonList[dName].tokenCost;
+        } catch (e) { return 0; }
+    },
+
     // Least-cleared dungeon that can actually START right now (tokens +
     // unlocked + boss). Diagnostics only — shown on the prep status line.
     // Tokens are EARNED by catching on routes, not by running dungeons
@@ -1120,6 +1155,7 @@ const GameplayBot = {
         this.activeDungeonName = dName;
         this.dungeonRunActive = true;
         this.dungeonEntered = false;
+        this.dungeonRunChain = !!(this.goal && this.goal.via === 'gym-prep');
         this.dungeonStartedAt = Date.now();
         try { this.dungeonClearsAtStart = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { this.dungeonClearsAtStart = 0; }
         this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
@@ -1221,11 +1257,20 @@ const GameplayBot = {
         this.dungeonCooldownUntil = now + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
         this.setAutoDungeon(false);
         if (cleared > this.dungeonClearsAtStart) {
+            this.chainRetryUntil = 0;   // chain continues: next link runs when affordable
             this.notify('success', 'Dungeon cleared', `Completed <b>${dName}</b> — ${cleared} clear${cleared === 1 ? '' : 's'} so far.`);
             this.logAction(`Cleared ${dName} dungeon (${cleared} total)`);
         } else {
+            if (this.dungeonRunChain) {
+                // Lost a CHAIN run: retry soon (30s pacing) instead of
+                // charging the long optional-run cooldown — the chain
+                // should visibly keep working toward the gym.
+                this.chainRetryUntil = now + 30 * GameConstants.SECOND;
+                this.logAction(`${dName} run failed — retrying in ~30s`);
+            } else {
+                this.logAction(`${dName} run failed — retrying after cooldown`);
+            }
             this.notify('warning', 'Dungeon failed', `Could not complete <b>${dName}</b> — grinding before the next attempt.`);
-            this.logAction(`${dName} run failed — retrying after cooldown`);
         }
     },
 
