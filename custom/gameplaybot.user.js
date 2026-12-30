@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.14
+// @version       0.4.15
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -127,6 +127,8 @@ const GameplayBot = {
     dexCache: null,            // cached Pokédex progress (refreshed every 30s)
     dexCacheAt: 0,
     purposeCache: null,        // optional-dungeon purpose checks (60s TTL)
+    dungeonSpawnCache: null,   // cached dungeon → Pokémon spawn map (60s TTL)
+    dungeonSpawnCacheAt: 0,
 
     deps: {},                 // dependency status for the UI
     depsRetryAt: 0,
@@ -616,10 +618,22 @@ const GameplayBot = {
                 break;
             }
 
-            case 'travel':
+            case 'travel': {
                 this.setAutoClick(false);
+                // Explain the blimp: which dex gate let it through, and
+                // what was still missing when the decision was made.
+                try {
+                    const dex = this.dexStatus();
+                    const gate = dex.active ? 'challenge' : (this.settings.pokedexFirst ? 'pokedexFirst' : 'none');
+                    let reason;
+                    if (dex.complete) reason = `dex ${dex.caught}/${dex.total} complete`;
+                    else if (gate === 'none') reason = `dex ${dex.caught}/${dex.total}, gate off`;
+                    else reason = `dex ${dex.caught}/${dex.total}, no route/dungeon for: ${dex.missing.slice(0, 5).join(', ')}${dex.missing.length > 5 ? '…' : ''}`;
+                    this.logAction(`Blimp gate (${gate}): ${reason}`);
+                } catch (e) { /* ignore */ }
                 this.travel();
                 break;
+            }
 
             case 'route': {
                 const route = goal.route;
@@ -1185,15 +1199,53 @@ const GameplayBot = {
 
     // Grind the easiest accessible route where a missing native spawns —
     // every defeat is a capture attempt, so the dex fills as we play.
-    // Missing Pokémon with no route spawn (dungeon/event-only) are
-    // skipped; when none are routable the hunt returns null and the bot
-    // falls through to other goals.
+    // Pass 2 covers the Pokédex challenge's favorite trick: natives the
+    // game HIDES in dungeons (no route spawn at all) — those become a
+    // dungeon goal via the full chain-walk (town gates, tokens).
+    // Only truly source-less misses (event/gift) fall through to travel.
     dexHuntGoal(dex) {
         for (const name of dex.missing) {
             const target = this.findRouteForPokemon(name);
             if (target) return { type: 'route', route: target.route, region: target.region, via: 'pokedex', huntName: name };
         }
+        const map = this.dungeonSpawnMap();
+        for (const name of dex.missing) {
+            try {
+                const poke = PokemonHelper.getPokemonByName(name);
+                const key = poke && poke.id > 0 ? Math.floor(poke.id) : -1;
+                for (const dName of (key >= 0 && map[key]) || []) {
+                    const g = this.dungeonGoalFor(dName);
+                    if (g) { g.via = 'pokedex'; g.huntName = name; return g; }
+                }
+            } catch (e) { /* ignore */ }
+        }
         return null;
+    },
+
+    // Cached dungeon → Pokémon spawn map (floor(id) → dungeon names).
+    // allAvailablePokemon() walks every enemy table, so it is scanned at
+    // most once a minute; the map powers the dex hunt's dungeon fallback.
+    dungeonSpawnMap() {
+        const now = Date.now();
+        if (this.dungeonSpawnCache && now - this.dungeonSpawnCacheAt < 60 * GameConstants.SECOND) return this.dungeonSpawnCache;
+        const map = {};
+        try {
+            for (const name in dungeonList) {
+                const d = dungeonList[name];
+                if (!d || typeof d.allAvailablePokemon !== 'function') continue;
+                for (const pname of d.allAvailablePokemon() || []) {
+                    try {
+                        const poke = PokemonHelper.getPokemonByName(pname);
+                        if (!poke || poke.id <= 0) continue;
+                        const key = Math.floor(poke.id);
+                        (map[key] = map[key] || []).push(name);
+                    } catch (e) { /* ignore */ }
+                }
+            }
+        } catch (e) { this.logError(e, 'dungeonSpawnMap'); }
+        this.dungeonSpawnCache = map;
+        this.dungeonSpawnCacheAt = now;
+        return map;
     },
 
     // Shared dungeon targeting: start the dungeon when possible; otherwise
