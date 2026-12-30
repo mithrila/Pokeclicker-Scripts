@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.13
+// @version       0.4.14
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -443,22 +443,22 @@ const GameplayBot = {
             }
         }
 
-        // 2. Region travel (champion beaten + Pokédex challenge satisfied)
+        // 2. Region travel — gated by the GAME and by the Pokédex rule.
+        // The 'Require Complete Pokédex' challenge is optional and the
+        // migration prompt can disable it FOR GOOD, after which
+        // ableToTravel() ignores the dex entirely — checking the dex only
+        // when travel was already blocked let the bot blimp away with gaps
+        // (the Johto-early bug). The Pokédex rule (in-game challenge OR
+        // the pokedexFirst setting) now blocks travel BEFORE it happens:
+        // hunt missing natives while the dex is incomplete, travel only
+        // when the game allows it AND no hunt is pending.
         if (this.settings.doTravel && now >= this.travelCooldownUntil) {
             try {
-                if (MapHelper.ableToTravel()) return { type: 'travel' };
-                // Travel blocked: when the Pokédex gate is in play (the
-                // in-game challenge OR the pokedexFirst setting — the
-                // challenge is optional and can be disabled for good by
-                // the migration prompt, after which the game ignores the
-                // dex entirely), HUNT the missing native Pokémon instead
-                // of drifting: every grind then feeds the gate that
-                // unblocks travel.
                 const dex = this.dexStatus();
-                if ((dex.active || this.settings.pokedexFirst) && !dex.complete && this.travelOtherwiseReady()) {
-                    const hunt = this.dexHuntGoal(dex);
-                    if (hunt) return hunt;
-                }
+                const dexBlocks = (dex.active || this.settings.pokedexFirst) && !dex.complete;
+                const hunt = (dexBlocks && this.travelOtherwiseReady()) ? this.dexHuntGoal(dex) : null;
+                if (MapHelper.ableToTravel() && !hunt) return { type: 'travel' };
+                if (hunt) return hunt;
             } catch (e) { /* ignore */ }
         }
 
