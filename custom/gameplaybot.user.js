@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.6
+// @version       0.4.7
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -107,6 +107,8 @@ const GameplayBot = {
     tempBattleCooldown: {},   // battleName -> timestamp (ms) after a loss
     tempBattleLosses: {},     // battleName -> consecutive losses (paces retries)
     dungeonRunActive: false,
+    dungeonEntered: false,      // a run counts only once gs === dungeon was seen
+    dungeonRetryUntil: 0,       // pacing after a start that never took
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
     dungeonStartedAt: 0,
@@ -353,6 +355,13 @@ const GameplayBot = {
         if (gs === GameConstants.GameState.dungeon) {
             return { type: 'dungeon', dungeon: this.activeDungeonName };
         }
+        // A dungeon start that is still pending (run flagged, game state not
+        // in the dungeon yet): HOLD in the dungeon town so EAC can
+        // initialize — moving off to a route would cancel the start.
+        if (this.dungeonRunActive && !this.dungeonEntered
+            && now < this.dungeonStartedAt + 15 * GameConstants.SECOND) {
+            return { type: 'dungeon', dungeon: this.activeDungeonName, via: 'starting' };
+        }
 
         // --- Nothing to battle with yet ---
         if (!this.c.hasParty) {
@@ -474,6 +483,7 @@ const GameplayBot = {
                 if (!MapHelper.isTownCurrentLocation(dName)) {
                     if (MapHelper.accessToTown(dName)) MapHelper.moveToTown(dName);
                 } else {
+                    if (Date.now() < (this.dungeonRetryUntil || 0)) break;   // pace a start that never took
                     this.startDungeonRun(dName);
                 }
                 break;
@@ -706,10 +716,11 @@ const GameplayBot = {
             // rather than restart it every tick or burn tokens on another
             // dungeon. Prep resumes the dungeon when the cooldown ends.
             const dName = goal.dungeon;
+            const cdLeft = Math.max(0, Math.round((this.dungeonCooldownUntil - Date.now()) / 1000));
             goal = { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true };
             goal.via = 'gym-prep';
             goal.questLine = `Unlock ${gym.leaderName}'s Gym`;
-            this.prepDiag = `${gym.leaderName}: ${dName} on cooldown — grinding for tokens`;
+            this.prepDiag = `${gym.leaderName}: ${dName} gated (run ${this.dungeonRunActive ? 'on' : 'off'}, cd ${cdLeft}s) — grinding for tokens`;
             return goal;
         }
         this.prepDiag = goal.tokenFarm
@@ -1108,6 +1119,7 @@ const GameplayBot = {
         if (!dungeon) return;
         this.activeDungeonName = dName;
         this.dungeonRunActive = true;
+        this.dungeonEntered = false;
         this.dungeonStartedAt = Date.now();
         try { this.dungeonClearsAtStart = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { this.dungeonClearsAtStart = 0; }
         this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
@@ -1165,6 +1177,7 @@ const GameplayBot = {
         if (!this.dungeonRunActive) return;
         const now = Date.now();
         if (gs === GameConstants.GameState.dungeon) {
+            this.dungeonEntered = true;
             // The dungeon timer only advances when the player MOVES, so a
             // stalled run (frozen pathfinding, hung catch animation) never
             // ends by itself and the bot would hold it forever. Wall-clock
@@ -1184,8 +1197,23 @@ const GameplayBot = {
             }
             return;   // still running
         }
-        // Run ended — win or loss? (clears only increment on a win)
         const dName = this.activeDungeonName;
+        if (!this.dungeonEntered) {
+            // The game state never became `dungeon`: EAC had a grace window
+            // to initialize (and the bot held position in the dungeon town)
+            // and could not enter — guides conflict, affordability check,
+            // or a failed handoff. Do NOT charge the long run cooldown for
+            // a start that never happened; retry shortly and say so.
+            if (now - this.dungeonStartedAt < 15 * GameConstants.SECOND) return;   // still entering
+            this.dungeonRunActive = false;
+            this.activeDungeonName = null;
+            this.dungeonRetryUntil = now + 15 * GameConstants.SECOND;
+            this.setAutoDungeon(false);
+            this.prepDiag = `${dName} start never took (game state stayed out of the dungeon) — retrying`;
+            this.logAction(`${dName} never started — retrying in 15s`);
+            return;
+        }
+        // Real run ended — win or loss? (clears only increment on a win)
         let cleared = 0;
         try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { /* ignore */ }
         this.dungeonRunActive = false;
