@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.17
+// @version       0.4.18
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -58,7 +58,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.4.17';
+const GAMEPLAYBOT_VERSION = '0.4.18';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -394,8 +394,11 @@ const GameplayBot = {
         // headline event — the "why did it do that / why is it silent"
         // answer lives here, not in a panel that empties on restart.
         try {
+            // 'wait' goals are not decisions — skipping them keeps the
+            // stream to real choices and stops cooldown flapping from
+            // filling the Log Book every throttle window.
             const key = this.goalKey(this.goal);
-            if (key !== this.lastGoalKey) {
+            if (this.goal && this.goal.type !== 'wait' && key !== this.lastGoalKey) {
                 const now = Date.now();
                 if (!this.lastGoalLogAt || now - this.lastGoalLogAt >= 15 * GameConstants.SECOND) {
                     this.lastGoalLogAt = now;
@@ -445,10 +448,11 @@ const GameplayBot = {
 
         // 0. Trainer battles (rivals etc.). Some expire once a badge is
         //    earned (e.g. the rival's first battle needs 0 badges), so they
-        //    outrank both the quest line and gym challenges.
+        //    outrank both the quest line and gym challenges. A trainer in
+        //    ANOTHER region waits behind the Pokédex gate.
         if (this.settings.doTempBattles) {
             const tb = this.findTemporaryBattle();
-            if (tb) return { type: 'tempBattle', battle: tb };
+            if (tb && !this.dexDefersGoal({ type: 'tempBattle', battle: tb })) return { type: 'tempBattle', battle: tb };
         }
 
         // 0.25 Expiring trainer battles: an unbeaten trainer battle that
@@ -458,7 +462,7 @@ const GameplayBot = {
         //    fresh save starts with 0 Route 22 kills.
         if (this.settings.doTempBattles) {
             const risk = this.findAtRiskTempBattle();
-            if (risk) {
+            if (risk && !this.dexDefersGoal({ type: 'route', route: risk.route, region: risk.region })) {
                 return { type: 'route', route: risk.route, region: risk.region, via: 'trainer-save', questLine: `Save ${risk.label}` };
             }
         }
@@ -466,10 +470,11 @@ const GameplayBot = {
         // 0.5 The main quest line: act on the active quest line's current
         //    quest (route grinding, gym, dungeon, talking to NPCs, capturing
         //    a specific Pokémon). Passive steps (catching, money, mining, ...)
-        //    fall through to the goals below.
+        //    fall through to the goals below. Cross-region quest steps wait
+        //    behind the Pokédex gate.
         if (this.settings.doQuests) {
             const qlg = this.questLineGoal();
-            if (qlg) return qlg;
+            if (qlg && !this.dexDefersGoal(qlg)) return qlg;
         }
 
         // 0.75 Gym prep: the next badge gym may be locked behind route
@@ -477,16 +482,27 @@ const GameplayBot = {
         //    themselves still locked (Route 4 needs Route 3 kills and a
         //    Mt. Moon clear before Misty's Route 4 kills can exist). Walk
         //    the whole unlock chain so gym progression never drifts onto
-        //    recurring quests.
+        //    recurring quests. THE Pokédex gate's biggest bypass: after
+        //    the Champion the next gym is Falkner (JOHTO), and this
+        //    priority outranks travel — without the deferral the travel
+        //    branch never runs again and the dex check dies here.
         if (this.settings.doGyms) {
             const prep = this.findGymPrepRoute();
-            if (prep) return prep;
+            if (prep) {
+                if (this.dexDefersGoal(prep)) {
+                    const dex = this.dexStatus();
+                    this.prepDiag = `gym chain leads to ${this.regionName(this.goalRegion(prep))} — dex ${dex.caught}/${dex.total}, hunting at home`;
+                } else {
+                    return prep;
+                }
+            }
         }
 
         // 1. Progression: next unbadged, unlocked, beatable gym
         if (this.settings.doGyms) {
             const gym = this.findNextGym();
-            if (gym && this.isGymBeatable(gym) && now >= (this.gymCooldown[gym.town] || 0)) {
+            if (gym && this.isGymBeatable(gym) && now >= (this.gymCooldown[gym.town] || 0)
+                && !this.dexDefersGoal({ type: 'gym', gym })) {
                 return { type: 'gym', gym };
             }
         }
@@ -510,20 +526,22 @@ const GameplayBot = {
             } catch (e) { /* ignore */ }
         }
 
-        // 3. Other active quests (random list: defeat/gym/dungeon/talk goals)
+        // 3. Other active quests (random list: defeat/gym/dungeon/talk
+        //    goals). Cross-region quest goals wait behind the Pokédex gate.
         if (this.settings.doQuests) {
             const qg = this.questListGoal();
-            if (qg) return qg;
+            if (qg && !this.dexDefersGoal(qg)) return qg;
         }
 
         // 4. Optional dungeon — only with a PURPOSE and SURPLUS tokens:
         // the next chain dungeon's entry cost is reserved, and the run
         // must earn its keep (a first clear, or a native the dex is
         // still missing). Purposeless re-runs are skipped and the tokens
-        // stay in the wallet — dungeons SPEND, catches EARN.
+        // stay in the wallet — dungeons SPEND, catches EARN. A dungeon in
+        // another region waits behind the Pokédex gate.
         if (this.settings.doDungeons && !this.dungeonRunActive && now >= this.dungeonCooldownUntil) {
             const d = this.findDungeon();
-            if (d) {
+            if (d && !this.dexDefersGoal({ type: 'dungeon', dungeon: d })) {
                 try {
                     if (DungeonRunner.canStartDungeon(dungeonList[d])) {
                         const reserve = this.nextChainDungeonReserve();
@@ -1242,6 +1260,60 @@ const GameplayBot = {
         this.dexCache = status;
         this.dexCacheAt = now;
         return status;
+    },
+
+    // The Pokédex rule in force AND the current region's dex still
+    // incomplete: cross-region work waits at home until the dex is done —
+    // the challenge's "complete the regional Pokédex before moving on",
+    // enforced even when the in-game challenge was disabled for good by
+    // the migration prompt (pokedexFirst covers that case).
+    dexBlocksCross() {
+        try {
+            const dex = this.dexStatus();
+            return (dex.active || this.settings.pokedexFirst) && !dex.complete;
+        } catch (e) { return false; }
+    },
+
+    // The region a goal targets — null when it has no location or the
+    // region can't be resolved (unresolvable goals are never deferred).
+    // Route goals carry .region; gyms and trainer battles resolve through
+    // their parent town (TownContent.parent, set by Town.ts's addParent);
+    // NPC goals through their town; dungeons through RegionDungeons.
+    goalRegion(g) {
+        if (!g) return null;
+        try {
+            if (g.region !== undefined && g.region !== null) return g.region;
+            const content = g.gym || g.battle;
+            if (content) {
+                if (content.parent && content.parent.region !== undefined) return content.parent.region;
+                const t = (typeof TownList !== 'undefined') ? TownList[content.town] : null;
+                return (t && t.region !== undefined) ? t.region : null;
+            }
+            if (g.town) {
+                const t = (typeof TownList !== 'undefined') ? TownList[g.town] : null;
+                if (t && t.region !== undefined) return t.region;
+            }
+            if (g.dungeon && GameConstants.RegionDungeons) {
+                for (let r = 0; r < GameConstants.RegionDungeons.length; r++) {
+                    const names = GameConstants.RegionDungeons[r] || [];
+                    if (names.indexOf(g.dungeon) >= 0) return r;
+                }
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    },
+
+    // True when the Pokédex gate is on, the dex is incomplete, and `g`
+    // targets a region other than the player's. Deferring such goals is
+    // what makes the gate bite: the badge chain's next gym (Falkner,
+    // Johto) sits at priority 0.75 — ABOVE travel (2) — so once it became
+    // computable the travel branch (and its dex gate) never ran again and
+    // the bot left with gaps. Deferred goals fall through to the travel
+    // branch, which hunts at home instead.
+    dexDefersGoal(g) {
+        if (!g || !this.dexBlocksCross()) return false;
+        const gr = this.goalRegion(g);
+        return gr !== null && gr !== this.c.region;
     },
 
     // Grind the easiest accessible route where a missing native spawns —
