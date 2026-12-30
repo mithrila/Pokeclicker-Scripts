@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.16
+// @version       0.4.17
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -57,6 +57,8 @@
  * ========================================================================== */
 
 /* ------------------------------------------------------------------ defaults */
+
+const GAMEPLAYBOT_VERSION = '0.4.17';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -123,6 +125,10 @@ const GameplayBot = {
     dungeonStartedAt: 0,
     dungeonClearsAtStart: 0,
     travelCooldownUntil: 0,
+    lastGoalKey: '',          // goal-change stream: dedupe key of the logged goal
+    lastGoalLogAt: 0,         // goal-change stream: throttle (15s minimum gap)
+    logbookMarkerAt: 0,       // when the "bot is here" Log Book entry was written
+    logbookDiag: '',          // last Log Book bridge failure (shown on overlay)
     prepDiag: '',              // why gym prep returned null (status line)
     dexCache: null,            // cached Pokédex progress (refreshed every 30s)
     dexCacheAt: 0,
@@ -204,6 +210,16 @@ const GameplayBot = {
             this.refreshState();
             this.ensureDependencies(false);
             this.tickCount++;
+
+            // One-time bridge proof: init() can run before the Log Book
+            // module exists, and a silent failure there looked exactly
+            // like "the bot never logged". The first ready tick writes a
+            // visible "bot is here" entry, so every session leaves
+            // evidence in OTHER even if nothing else ever happens.
+            if (!this.logbookMarkerAt && App.game && App.game.logbook) {
+                this.logbookMarkerAt = Date.now();
+                this.logAction(`Gameplay Bot v${GAMEPLAYBOT_VERSION} online — its decisions stream into this Log Book (filter: OTHER)`);
+            }
 
             const gs = this.c.gameState;
 
@@ -372,6 +388,36 @@ const GameplayBot = {
             this.lastComputeError = (e && e.message) ? String(e.message) : String(e);
             this.lastComputeErrorAt = Date.now();
         }
+        // Goal-change stream: every decision change also lands in the Log
+        // Book (deduped, throttled to one entry per 15s) so the bot's
+        // reasoning is reviewable even during quiet stretches with no
+        // headline event — the "why did it do that / why is it silent"
+        // answer lives here, not in a panel that empties on restart.
+        try {
+            const key = this.goalKey(this.goal);
+            if (key !== this.lastGoalKey) {
+                const now = Date.now();
+                if (!this.lastGoalLogAt || now - this.lastGoalLogAt >= 15 * GameConstants.SECOND) {
+                    this.lastGoalLogAt = now;
+                    this.lastGoalKey = key;
+                    this.logAction(`Goal → ${this.describeGoal()}`);
+                }
+            }
+        } catch (e) { /* never let logging break decisions */ }
+    },
+
+    // Stable identity of a goal for the change stream: type plus whatever
+    // identifies the target. Plain fields only — goal objects embed game
+    // objects (gym/battle) that must not be serialized.
+    goalKey(g) {
+        if (!g) return 'none';
+        const target = g.gym ? `gym:${g.gym.town || g.gym.leaderName || '?'}`
+            : g.dungeon ? `dun:${g.dungeon}${g.via ? `:${g.via}` : ''}`
+            : g.route ? `route:${g.route}${g.via ? `:${g.via}` : ''}`
+            : g.battle ? `battle:${g.battle.name}`
+            : g.town ? `npc:${g.town}`
+            : g.reason || '';
+        return `${g.type}|${target}`;
     },
 
     computeGoal(gs) {
@@ -1774,7 +1820,9 @@ const GameplayBot = {
             : (c.town ? `Town: ${c.town}` : this.regionName(c.region)));
         set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}  ·  ★${this.fmt(c.questPoints)}`);
         set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
-        set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`);
+        set('gb-deps', `EnhancedAC ${this.deps.enhancedautoclicker ? '✓' : '✗'}  ·  AutoQuest ${this.deps.autoquestcompleter ? '✓' : '✗'}${this.restartPending ? ' (restart!)' : ''}`
+            + (this.logbookDiag ? `  ·  log ✗ ${String(this.logbookDiag).slice(0, 44)}`
+                : this.logbookMarkerAt ? '  ·  log ✓' : '  ·  log …'));
 
         const logEl = document.getElementById('gb-log');
         if (logEl) logEl.innerHTML = this.recentActions.map((a) => `<div>${a}</div>`).join('');
@@ -1802,14 +1850,19 @@ const GameplayBot = {
     },
 
     // One Log Book entry, best-effort (the module may be absent in old
-    // saves; the OTHER filter may be toggled off in settings).
+    // saves; the OTHER filter may be toggled off in settings). Failures
+    // are recorded, not swallowed: the overlay shows them next to the
+    // dependency checks, so a broken bridge is visible without a console.
     logbook(text) {
         try {
             const type = (typeof LogBookTypes !== 'undefined' && LogBookTypes && LogBookTypes.OTHER)
                 ? LogBookTypes.OTHER
                 : { display: 'dark', label: 'OTHER' };
             App.game.logbook.newLog(type, { key: 'notTranslated', vars: { text } });
-        } catch (e) { /* ignore */ }
+            this.logbookDiag = '';
+        } catch (e) {
+            this.logbookDiag = (e && e.message) ? String(e.message) : String(e);
+        }
     },
 
     notify(type, title, message) {
