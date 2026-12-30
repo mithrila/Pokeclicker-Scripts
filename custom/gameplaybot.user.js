@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.11
+// @version       0.4.12
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -72,6 +72,7 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     doCatchFilters: true,  // give every catch filter a ball (no wasted kills)
     ballKeep: 1000,        // minimum Poké Balls to keep
     ballBatch: 1000,       // how many to buy per restock
+    pokedexFirst: true,    // hunt missing regional dex Pokémon before traveling
 };
 
 const GAMEPLAYBOT_SETTING_DEFS = [
@@ -88,6 +89,7 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'doCatchFilters',  label: 'Manage catch filters (balls)',      type: 'bool' },
     { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
     { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
+    { key: 'pokedexFirst',    label: 'Pokédex first (hunt missing before travel)', type: 'bool' },
 ];
 
 /* --------------------------------------------------------------------- bot */
@@ -122,6 +124,8 @@ const GameplayBot = {
     dungeonClearsAtStart: 0,
     travelCooldownUntil: 0,
     prepDiag: '',              // why gym prep returned null (status line)
+    dexCache: null,            // cached Pokédex progress (refreshed every 30s)
+    dexCacheAt: 0,
 
     deps: {},                 // dependency status for the UI
     depsRetryAt: 0,
@@ -442,6 +446,18 @@ const GameplayBot = {
         if (this.settings.doTravel && now >= this.travelCooldownUntil) {
             try {
                 if (MapHelper.ableToTravel()) return { type: 'travel' };
+                // Travel blocked: when the Pokédex gate is in play (the
+                // in-game challenge OR the pokedexFirst setting — the
+                // challenge is optional and can be disabled for good by
+                // the migration prompt, after which the game ignores the
+                // dex entirely), HUNT the missing native Pokémon instead
+                // of drifting: every grind then feeds the gate that
+                // unblocks travel.
+                const dex = this.dexStatus();
+                if ((dex.active || this.settings.pokedexFirst) && !dex.complete && this.travelOtherwiseReady()) {
+                    const hunt = this.dexHuntGoal(dex);
+                    if (hunt) return hunt;
+                }
             } catch (e) { /* ignore */ }
         }
 
@@ -949,15 +965,11 @@ const GameplayBot = {
             }
 
             case 'GainTokensQuest': {
-                // Run dungeons while this quest is active (tokens also come
-                // from catching, but dungeons are the fast lane)
-                const d = this.findDungeon();
-                if (d) {
-                    try {
-                        if (DungeonRunner.canStartDungeon(dungeonList[d])) return { type: 'dungeon', dungeon: d };
-                    } catch (e) { /* ignore */ }
-                }
-                return null;
+                // Captures are the token source (each capture pays
+                // routeDungeonTokens; dungeon captures pay NOTHING and
+                // the run itself SPENDS the entry tokens). Grind the best
+                // route — the wallet grows instead of draining on runs.
+                return { type: 'route', route: this.bestRoute(), region: this.c.region, tokenFarm: true };
             }
 
             case 'CaptureSpecificPokemonQuest': {
@@ -1084,6 +1096,68 @@ const GameplayBot = {
                     return { battle: b, label: this.battleLabel(b), route: r.route, region: r.region };
                 }
             }
+        }
+        return null;
+    },
+
+    // The other travel gate is satisfied: the next region's starting town
+    // is unlocked (or we are at the last region — dex hunting still pays).
+    // Used to tell "travel blocked by the Pokédex" (→ hunt) apart from
+    // "travel blocked by story progress" (→ keep playing).
+    travelOtherwiseReady() {
+        try {
+            if (player.highestRegion() >= GameConstants.MAX_AVAILABLE_REGION) return true;
+            const next = GameConstants.StartingTowns[player.highestRegion() + 1];
+            return !next || !TownList[next] || TownList[next].isUnlocked();
+        } catch (e) { return false; }
+    },
+
+    // Pokédex progress on the achievement's own basis: unique NATIVE
+    // catches in the current region vs. the 'X Master' requirement — the
+    // same count ableToTravel() gates on. Missing names are deduped by
+    // base id (forms share a dex slot). Cached 30s: the native scan
+    // touches the whole Pokémon list.
+    dexStatus() {
+        const now = Date.now();
+        if (this.dexCache && now - this.dexCacheAt < 30 * GameConstants.SECOND) return this.dexCache;
+        const status = { active: false, caught: 0, total: 0, complete: true, missing: [] };
+        try {
+            const region = this.c.region;
+            status.active = App.game.challenges.list.requireCompletePokedex.active();
+            const caughtIds = new Set();
+            for (const p of App.game.party.caughtPokemon) {
+                if (!p || p.id <= 0) continue;
+                try { if (PokemonHelper.calcNativeRegion(p.name) === region) caughtIds.add(Math.floor(p.id)); } catch (e) { /* ignore */ }
+            }
+            status.total = PokemonHelper.calcUniquePokemonsByRegion(region);
+            status.caught = caughtIds.size;
+            const seenIds = new Set();
+            for (const p of pokemonList) {
+                let id = -1;
+                try {
+                    if (PokemonHelper.calcNativeRegion(p.name) !== region) continue;
+                    id = Math.floor(p.id);
+                } catch (e) { continue; }
+                if (id < 0 || seenIds.has(id)) continue;
+                seenIds.add(id);
+                if (!caughtIds.has(id)) status.missing.push(p.name);
+            }
+            status.complete = status.caught >= status.total && status.missing.length === 0;
+        } catch (e) { this.logError(e, 'dexStatus'); }
+        this.dexCache = status;
+        this.dexCacheAt = now;
+        return status;
+    },
+
+    // Grind the easiest accessible route where a missing native spawns —
+    // every defeat is a capture attempt, so the dex fills as we play.
+    // Missing Pokémon with no route spawn (dungeon/event-only) are
+    // skipped; when none are routable the hunt returns null and the bot
+    // falls through to other goals.
+    dexHuntGoal(dex) {
+        for (const name of dex.missing) {
+            const target = this.findRouteForPokemon(name);
+            if (target) return { type: 'route', route: target.route, region: target.region, via: 'pokedex', huntName: name };
         }
         return null;
     },
@@ -1562,7 +1636,7 @@ const GameplayBot = {
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
-            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}`; break;
+            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}`; break;
             default: base = g.type; break;
         }
         return g.questLine ? `${base} · ${g.questLine}` : base;
@@ -1592,6 +1666,12 @@ const GameplayBot = {
             goalText += `  ⚠ ${this.lastComputeError}`;   // frozen-goal warning
         }
         if (this.prepDiag) goalText += `  · prep: ${this.prepDiag}`;
+        try {
+            const dex = this.dexStatus();
+            if (dex.active || this.settings.pokedexFirst) {
+                goalText += `  · dex ${dex.caught}/${dex.total}`;
+            }
+        } catch (e) { /* ignore */ }
         if (this.noProgressFor >= 60 && this.goal && this.goal.type !== 'wait') {
             goalText += `  ⏸ ${this.noProgressFor}s no progress`;
         }
