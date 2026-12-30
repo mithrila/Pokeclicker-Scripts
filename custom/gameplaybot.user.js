@@ -2,10 +2,10 @@
 // @name          [Pokeclicker] Gameplay Bot
 // @namespace     Pokeclicker Scripts
 // @author        mithrila
-// @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus, EV gains), and delegates execution to the existing Ephenia scripts.
+// @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.5.0
+// @version       0.5.1
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -57,8 +57,8 @@
  *                      their localStorage flag, so changes apply on the
  *                      next restart): Simple Auto Farmer, Enhanced Auto
  *                      Mine, Enhanced Auto Hatchery, Auto Battle Frontier,
- *                      Auto Safari Zone, Perky Pokerus Pandemic, Omega
- *                      Protein Gains. Each script's own automation toggles
+ *                      Auto Safari Zone, Perky Pokerus Pandemic. Each
+ *                      script's own automation toggles
  *                      are force-synced once per session so the loops run;
  *                      manual button changes survive the session. Their
  *                      states are surfaced on the status overlay, and the
@@ -71,7 +71,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.5.0';
+const GAMEPLAYBOT_VERSION = '0.5.1';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -96,7 +96,6 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     doFrontier: true,      // Auto Battle Frontier
     doSafari: true,        // Auto Safari Zone
     doPokerus: true,       // Perky Pokerus Pandemic: Pokérus spreads from any contagious egg
-    doProteinGains: true,  // Omega Protein Gains: uncapped Protein/Calcium, raised Carbos cap
 };
 
 const GAMEPLAYBOT_SETTING_DEFS = [
@@ -120,7 +119,6 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'doFrontier',      label: 'Battle Frontier (Auto Battle Frontier)',      type: 'bool' },
     { key: 'doSafari',        label: 'Safari Zone (Auto Safari Zone)',              type: 'bool' },
     { key: 'doPokerus',       label: 'Pokérus spreading (Perky Pokerus Pandemic)',  type: 'bool' },
-    { key: 'doProteinGains',  label: 'Uncapped EV gains (Omega Protein Gains)',     type: 'bool' },
 ];
 
 // P2 activity orchestration table: bot setting -> existing activity script.
@@ -144,7 +142,6 @@ const GAMEPLAYBOT_ACTIVITIES = [
     { key: 'doFrontier',     script: 'autobattlefrontier',   label: 'Frontier' },
     { key: 'doSafari',       script: 'autosafarizone',       label: 'Safari' },
     { key: 'doPokerus',      script: 'perkypokeruspandemic', label: 'PKRS' },
-    { key: 'doProteinGains', script: 'omegaproteingains',    label: 'EV' },
 ];
 
 /* --------------------------------------------------------------------- bot */
@@ -448,6 +445,19 @@ const GameplayBot = {
                     if (localStorage.getItem(k) == null) { localStorage.setItem(k, String(v)); wrote = true; }
                 }
                 if (wrote) needsRestart = true;
+            }
+        }
+
+        // One-shot cleanup (v0.5.1): v0.5.0 briefly enabled Omega Protein
+        // Gains as an activity; the user removed it from the bot. Turn it
+        // off once — a persistent marker means the bot never touches that
+        // script again, so a manual enable in the desktop app sticks.
+        if (!localStorage.getItem('gameplaybot_omegaproteingains_off')) {
+            localStorage.setItem('gameplaybot_omegaproteingains_off', 'true');
+            if (localStorage.getItem('omegaproteingains') === 'true') {
+                localStorage.setItem('omegaproteingains', 'false');
+                needsRestart = true;
+                this.logAction('Disabled Omega Protein Gains (removed from the bot)');
             }
         }
 
