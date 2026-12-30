@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.15
+// @version       0.4.16
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -630,6 +630,7 @@ const GameplayBot = {
                     else if (gate === 'none') reason = `dex ${dex.caught}/${dex.total}, gate off`;
                     else reason = `dex ${dex.caught}/${dex.total}, no route/dungeon for: ${dex.missing.slice(0, 5).join(', ')}${dex.missing.length > 5 ? '…' : ''}`;
                     this.logAction(`Blimp gate (${gate}): ${reason}`);
+                    this.notify('info', 'Blimp gate', reason);
                 } catch (e) { /* ignore */ }
                 this.travel();
                 break;
@@ -1793,6 +1794,22 @@ const GameplayBot = {
         if (this.recentActions.length > 6) this.recentActions.length = 6;
         const logEl = document.getElementById('gb-log');
         if (logEl) logEl.innerHTML = this.recentActions.map((a) => `<div>${a}</div>`).join('');
+        // The bot's own panel is easy to miss and gone after a restart —
+        // every action ALSO goes to the in-game Log Book (OTHER type,
+        // raw text via the notTranslated key) so the whole history is
+        // reviewable in the game's own UI.
+        this.logbook(msg);
+    },
+
+    // One Log Book entry, best-effort (the module may be absent in old
+    // saves; the OTHER filter may be toggled off in settings).
+    logbook(text) {
+        try {
+            const type = (typeof LogBookTypes !== 'undefined' && LogBookTypes && LogBookTypes.OTHER)
+                ? LogBookTypes.OTHER
+                : { display: 'dark', label: 'OTHER' };
+            App.game.logbook.newLog(type, { key: 'notTranslated', vars: { text } });
+        } catch (e) { /* ignore */ }
     },
 
     notify(type, title, message) {
@@ -1812,6 +1829,7 @@ const GameplayBot = {
         this._lastErrorAt = now;
         this._lastErrorCtx = ctx;
         console.error(`[GameplayBot] ${ctx}:`, e);
+        this.logbook(`⚠ ${ctx}: ${(e && e.message) || e}`);
     },
 
     /* ============================================================= UI ==== */
