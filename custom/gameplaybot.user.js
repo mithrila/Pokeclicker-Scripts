@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.12
+// @version       0.4.13
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -126,6 +126,7 @@ const GameplayBot = {
     prepDiag: '',              // why gym prep returned null (status line)
     dexCache: null,            // cached Pokédex progress (refreshed every 30s)
     dexCacheAt: 0,
+    purposeCache: null,        // optional-dungeon purpose checks (60s TTL)
 
     deps: {},                 // dependency status for the UI
     depsRetryAt: 0,
@@ -467,11 +468,11 @@ const GameplayBot = {
             if (qg) return qg;
         }
 
-        // 4. Optional dungeon — only spends SURPLUS tokens: the next
-        // chain dungeon's entry cost is reserved, so optional runs never
-        // eat the tokens the gym chain needs next (the old behaviour was
-        // re-running the least-cleared dungeon every interval and draining
-        // the wallet dry while the chain waited).
+        // 4. Optional dungeon — only with a PURPOSE and SURPLUS tokens:
+        // the next chain dungeon's entry cost is reserved, and the run
+        // must earn its keep (a first clear, or a native the dex is
+        // still missing). Purposeless re-runs are skipped and the tokens
+        // stay in the wallet — dungeons SPEND, catches EARN.
         if (this.settings.doDungeons && !this.dungeonRunActive && now >= this.dungeonCooldownUntil) {
             const d = this.findDungeon();
             if (d) {
@@ -479,7 +480,8 @@ const GameplayBot = {
                     if (DungeonRunner.canStartDungeon(dungeonList[d])) {
                         const reserve = this.nextChainDungeonReserve();
                         if (this.c.tokens - reserve >= dungeonList[d].tokenCost) {
-                            return { type: 'dungeon', dungeon: d, via: 'optional' };
+                            const purpose = this.dungeonRunPurpose(d);
+                            if (purpose) return { type: 'dungeon', dungeon: d, via: 'optional', purpose };
                         }
                     }
                 } catch (e) { /* ignore */ }
@@ -1100,6 +1102,38 @@ const GameplayBot = {
         return null;
     },
 
+    // Purpose check for OPTIONAL dungeon runs: a run must earn its token
+    // cost — a first clear, or a native the Pokédex is still missing
+    // (dungeon spawns are exactly where dex-locked Pokémon live; the game
+    // even hides them on purpose for the Pokédex challenge). Purposeless
+    // re-runs return null and the bot grinds routes instead. Cached 60s —
+    // the spawn scan touches every enemy table.
+    dungeonRunPurpose(dName) {
+        const cached = this.purposeCache && this.purposeCache[dName];
+        if (cached && Date.now() - cached.at < 60 * GameConstants.SECOND) return cached.purpose;
+        let purpose = null;
+        const d = dungeonList[dName];
+        try {
+            let cleared = 0;
+            try { cleared = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { /* ignore */ }
+            if (cleared === 0) {
+                purpose = 'first clear';
+            } else if (d && typeof d.allAvailablePokemon === 'function') {
+                const caughtIds = new Set();
+                for (const p of App.game.party.caughtPokemon) { if (p && p.id > 0) caughtIds.add(Math.floor(p.id)); }
+                for (const name of d.allAvailablePokemon() || []) {
+                    try {
+                        const poke = PokemonHelper.getPokemonByName(name);
+                        if (poke && poke.id > 0 && !caughtIds.has(Math.floor(poke.id))) { purpose = `missing ${name}`; break; }
+                    } catch (e) { /* ignore */ }
+                }
+            }
+        } catch (e) { this.logError(e, 'dungeonRunPurpose'); }
+        if (!this.purposeCache) this.purposeCache = {};
+        this.purposeCache[dName] = { purpose, at: Date.now() };
+        return purpose;
+    },
+
     // The other travel gate is satisfied: the next region's starting town
     // is unlocked (or we are at the last region — dex hunting still pays).
     // Used to tell "travel blocked by the Pokédex" (→ hunt) apart from
@@ -1632,7 +1666,7 @@ const GameplayBot = {
         switch (g.type) {
             case 'wait': base = `Waiting (${g.reason || 'idle'})`; break;
             case 'gym': base = `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`; break;
-            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon${g.via ? ` [${g.via}]` : ''}`; break;
+            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon${g.via ? ` [${g.via}${g.purpose ? `: ${g.purpose}` : ''}]` : ''}`; break;
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
