@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, and delegates the execution to Enhanced Auto Clicker and Auto Quest Completer.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.4.9
+// @version       0.4.10
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -113,6 +113,9 @@ const GameplayBot = {
     dungeonRunChain: false,     // the in-flight run belongs to the gym chain (vs. an optional run)
     dungeonFails: {},           // consecutive failed/never-started runs per dungeon
     dungeonSkipUntil: {},       // a dungeon that keeps failing is skipped for a while
+    lastFingerprint: null,      // progress watchdog: last observable state snapshot
+    lastProgressAt: 0,          // when the fingerprint last changed
+    noProgressFor: 0,           // seconds since the last change (overlay)
     activeDungeonName: null,
     dungeonCooldownUntil: 0,
     dungeonStartedAt: 0,
@@ -199,6 +202,21 @@ const GameplayBot = {
 
             if (!this.running) { this.updateStatus(gs, 'paused'); return; }
             if (gs === GameConstants.GameState.paused) { this.updateStatus(gs, 'paused'); return; }
+
+            // Progress watchdog: a fingerprint of everything observable that
+            // moves during normal play (state, location, wallet). An
+            // actionable goal that leaves it unchanged for a minute is
+            // probably wedged — say so on the overlay instead of spinning
+            // silently. Any change resets the clock.
+            const fp = `${gs}|${this.c.town}|${this.c.route}|${this.c.tokens}|${this.c.money}|${this.c.questPoints}`;
+            if (fp !== this.lastFingerprint) {
+                this.lastFingerprint = fp;
+                this.lastProgressAt = Date.now();
+            }
+            this.noProgressFor = Math.round((Date.now() - (this.lastProgressAt || Date.now())) / 1000);
+            if (this.noProgressFor === 60 && this.goal) {
+                this.logAction(`No observable progress for 60s (goal: ${this.goal.type}, state: ${gs}, town: ${this.c.town})`);
+            }
 
             // Temporary battles: just make sure they get clicked (Enhanced Auto Clicker
             // handles the rest). Frontier/Safari are managed by their own scripts.
@@ -527,7 +545,17 @@ const GameplayBot = {
                     if (MapHelper.accessToTown(dName)) MapHelper.moveToTown(dName);
                 } else {
                     if (Date.now() < (this.dungeonRetryUntil || 0)) break;   // pace a start that never took
-                    this.startDungeonRun(dName);
+                    if (!this.dungeonRunActive || this.activeDungeonName !== dName) {
+                        // Flag the run ONCE. Re-flagging every tick used to
+                        // reset dungeonStartedAt forever, so neither the
+                        // 15s hold in computeGoal nor the never-started
+                        // grace in trackDungeon could ever expire — the bot
+                        // wedged in the dungeon town re-arming a start that
+                        // never took (Rock Tunnel, Rocket Game Corner).
+                        // Now: flag once, hold in computeGoal while EAC
+                        // initializes, and let trackDungeon's grace decide.
+                        this.startDungeonRun(dName);
+                    }
                 }
                 break;
             }
@@ -1290,8 +1318,18 @@ const GameplayBot = {
             this.dungeonRetryUntil = now + 15 * GameConstants.SECOND;
             this.setAutoDungeon(false);
             this.noteDungeonFail(dName);
-            this.prepDiag = `${dName} start never took (game state stayed out of the dungeon) — retrying`;
-            this.logAction(`${dName} never started — retrying in 15s`);
+            // Why couldn't it start? Spell out EAC's gate that declined.
+            let why = 'unknown';
+            try {
+                const ec = this.EC;
+                if (App.game.gameState !== GameConstants.GameState.town) why = 'game state not town';
+                else if (!(player.town instanceof DungeonTown)) why = 'town has no dungeon';
+                else if (typeof DungeonGuides !== 'undefined' && DungeonGuides.hired()) why = 'guides hired';
+                else if (ec && typeof ec.canStartAutoDungeon === 'function' && !ec.canStartAutoDungeon()) why = 'EAC gate: locked or unaffordable';
+                else why = 'EAC accepted but never entered';
+            } catch (e) { /* ignore */ }
+            this.prepDiag = `${dName} start never took (${why}) — retrying`;
+            this.logAction(`${dName} never started (${why}) — retrying in 15s`);
             return;
         }
         // Real run ended — win or loss? (clears only increment on a win)
@@ -1554,6 +1592,9 @@ const GameplayBot = {
             goalText += `  ⚠ ${this.lastComputeError}`;   // frozen-goal warning
         }
         if (this.prepDiag) goalText += `  · prep: ${this.prepDiag}`;
+        if (this.noProgressFor >= 60 && this.goal && this.goal.type !== 'wait') {
+            goalText += `  ⏸ ${this.noProgressFor}s no progress`;
+        }
         set('gb-goal', goalText);
         set('gb-quest', this.c.questLine
             ? `${this.c.questLine}${this.c.questText ? `: ${this.c.questText}` : ''}`
