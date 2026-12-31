@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.0
+// @version       0.6.1
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -68,14 +68,16 @@
  *                      Their states are surfaced on the status overlay, and the
  *                      frontier/safari game states are handled by those
  *                      scripts (best-effort clicking otherwise).
- *    7. Pokédex hunt : complete the regional dex before traveling. Route and
- *                      dungeon passes catch wild natives; the HATCHERY passes
- *                      fill the rest — egg items for natives that only hatch,
- *                      evolution stones (and catching the prevolution) for
- *                      natives reached by evolving, breeding the adult for
- *                      babies, and mine-and-revive for fossils. While any of
- *                      those sources is still resolving the blimp stays
- *                      grounded and the bot keeps playing at home.
+ *    7. Pokédex hunt : complete the regional dex before traveling. Route
+ *                      (fishing-rod aware) and dungeon passes catch wild
+ *                      natives; the HATCHERY passes fill the rest — egg
+ *                      items for natives that only hatch (Mystery eggs
+ *                      excluded — not worth the QP), evolution stones (and
+ *                      catching the prevolution) for natives reached by
+ *                      evolving, breeding the adult for babies, and
+ *                      mine-and-revive for fossils. While any of those
+ *                      sources is still resolving the blimp stays grounded
+ *                      and the bot keeps playing at home.
  *
  *  A ~1s decision tick evaluates a priority-ordered goal and executes it
  *  idempotently. A small status overlay + a Scripts settings tab are provided.
@@ -83,7 +85,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.0';
+const GAMEPLAYBOT_VERSION = '0.6.1';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -1248,22 +1250,39 @@ const GameplayBot = {
         return null;
     },
 
-    // Easiest accessible route in the current region where the Pokémon spawns
-    // (land or water). Capture quests progress fastest where every defeat is
-    // a capture attempt, and getRoutesByRegion lists routes in difficulty
+    // Easiest accessible route in the current region where the Pokémon
+    // ACTUALLY spawns. Capture quests progress fastest where every defeat
+    // is a capture attempt, and getRoutesByRegion lists routes in difficulty
     // order — so the first matching route is the easy choice.
+    // Water spawns follow the game's own gate (RouteHelper): a water Pokémon
+    // only appears when the Super Rod is owned OR the route has no land
+    // spawns at all. The rod is a veteran-shop carry-over a first save may
+    // never see, so counting raw water lists wedged the dex hunt on a route
+    // that could never produce the native (the Psyduck stall — the dungeon
+    // pass covers it instead: Seafoam / Berry Forest / Cerulean Cave).
     findRouteForPokemon(name) {
         const region = this.c.region;
         try {
+            const rod = this.hasFishingRod();
             const routes = Routes.getRoutesByRegion(region) || [];
             for (const r of routes) {
                 const p = r.pokemon;
                 if (!p) continue;
-                const spawns = (p.land && p.land.indexOf(name) >= 0) || (p.water && p.water.indexOf(name) >= 0);
+                const waterOk = rod || (p.land && p.land.length === 0);
+                const spawns = (p.land && p.land.indexOf(name) >= 0)
+                    || (p.headbutt && p.headbutt.indexOf(name) >= 0)
+                    || (waterOk && p.water && p.water.indexOf(name) >= 0);
                 if (spawns && MapHelper.accessToRoute(r.number, region)) return { route: r.number, region };
             }
         } catch (e) { this.logError(e, 'findRouteForPokemon'); }
         return null;
+    },
+
+    // Super Rod owned? The game's only rod — a veteran-shop carry-over
+    // (visible only when a PREVIOUS save had one), so a first playthrough
+    // may never get it. Gates every water spawn (RouteHelper's own check).
+    hasFishingRod() {
+        try { return App.game.keyItems.hasKeyItem(KeyItemType.Super_rod); } catch (e) { return false; }
     },
 
     // First trainer battle that is unlocked, not yet beaten, not on a loss
@@ -1569,12 +1588,15 @@ const GameplayBot = {
     // egg placed now pools regions 0..highestRegion. Returns the ItemList key
     // (e.g. 'Fire_egg') or null. The EggItemType reverse map works for both
     // numeric and string enums, so this survives a future enum change.
+    // Mystery_egg is excluded by policy: its pool is all common route/dungeon
+    // spawns, so the egg is never worth the quest points.
     eggTypeFor(name, highest) {
         try {
             const hl = App.game.breeding.hatchList;
             for (const key in hl) {
                 const eggName = GameConstants.EggItemType[key];
                 if (!eggName) continue;
+                if (eggName === 'Mystery_egg') continue;
                 const byRegion = hl[key] || [];
                 for (let r = 0; r <= highest && r < byRegion.length; r++) {
                     const list = byRegion[r];
