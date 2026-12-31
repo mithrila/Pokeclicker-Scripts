@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.2
+// @version       0.6.3
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -74,7 +74,12 @@
  *                      scripts (best-effort clicking otherwise).
  *    7. Pokédex hunt : complete the regional dex before traveling. Route
  *                      (fishing-rod aware) and dungeon passes catch wild
- *                      natives; the HATCHERY passes fill the rest — egg
+ *                      natives — the dungeon pass only targets dungeons of
+ *                      the CURRENT region (a cross-region den like Galar's
+ *                      Max Lair can't be reached while the dex gate keeps
+ *                      the player home, and its 33.9M-token cost turned the
+ *                      hunt into an endless token farm); the HATCHERY passes
+ *                      fill the rest — egg
  *                      items for natives that only hatch (Mystery eggs
  *                      excluded — not worth the QP), evolution stones (and
  *                      catching the prevolution) for natives reached by
@@ -89,7 +94,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.2';
+const GAMEPLAYBOT_VERSION = '0.6.3';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -1387,7 +1392,7 @@ const GameplayBot = {
         return null;
     },
 
-    // Easiest accessible route in the current region where the Pokémon
+    // Grind the easiest accessible route where the Pokémon
     // ACTUALLY spawns. Capture quests progress fastest where every defeat
     // is a capture attempt, and getRoutesByRegion lists routes in difficulty
     // order — so the first matching route is the easy choice.
@@ -1397,6 +1402,17 @@ const GameplayBot = {
     // never see, so counting raw water lists wedged the dex hunt on a route
     // that could never produce the native (the Psyduck stall — the dungeon
     // pass covers it instead: Seafoam / Berry Forest / Cerulean Cave).
+    //
+    // Ivysaur stall (v0.6.3): Ivysaur has no route spawn at all — its only
+    // "dungeon" is Galar's Max Lair (a string enemy, so it lands in the
+    // spawn map even while the den is locked). The dungeon pass chained to
+    // it, found no town prep (its gate is the quest line 'The Lair of
+    // Giants'), and fell through to farming tokens for a 33.9M-cost den
+    // that can never open in Kanto — "Grinding Route 3 — hunting Ivysaur"
+    // forever, while the real source (a grass egg → Bulbasaur → level
+    // evolution) sat one pass later. Cross-region dungeons are now skipped
+    // here and in huntSourceGoal; the native resolves through its egg /
+    // evolution source instead.
     findRouteForPokemon(name) {
         const region = this.c.region;
         try {
@@ -1629,10 +1645,13 @@ const GameplayBot = {
     // every defeat is a capture attempt, so the dex fills as we play.
     // Pass 2 covers the Pokédex challenge's favorite trick: natives the
     // game HIDES in dungeons (no route spawn at all) — those become a
-    // dungeon goal via the full chain-walk (town gates, tokens). Pass 3
-    // covers natives whose SOURCE is an evolution prevolution or a
-    // breeding adult — hunt that source instead. Only truly source-less
-    // misses (event/gift) fall through to travel.
+    // dungeon goal via the full chain-walk (town gates, tokens). Only
+    // dungeons of the CURRENT region qualify: a cross-region den is
+    // unreachable while the dex gate keeps the player home (see the
+    // Ivysaur stall note on findRouteForPokemon). Pass 3 covers natives
+    // whose SOURCE is an evolution prevolution or a breeding adult — hunt
+    // that source instead. Only truly source-less misses (event/gift) fall
+    // through to travel.
     dexHuntGoal(dex) {
         for (const name of dex.missing) {
             const target = this.findRouteForPokemon(name);
@@ -1644,6 +1663,7 @@ const GameplayBot = {
                 const poke = PokemonHelper.getPokemonByName(name);
                 const key = poke && poke.id > 0 ? Math.floor(poke.id) : -1;
                 for (const dName of (key >= 0 && map[key]) || []) {
+                    if (!this.dungeonInCurrentRegion(dName)) continue;
                     const g = this.dungeonGoalFor(dName);
                     if (g) { g.via = 'pokedex'; g.huntName = name; return g; }
                 }
@@ -1870,8 +1890,13 @@ const GameplayBot = {
         const fossils = this.fossilMap();
         let highest = 0;
         try { highest = player.highestRegion(); } catch (e) { /* ignore */ }
+        // Eggs only hold the blimp while the hatchery is actually open —
+        // a locked hatchery means no egg ever hatches, and waiting on one
+        // would ground the bot forever.
+        let breedingOpen = true;
+        try { breedingOpen = App.game.breeding.canAccess(); } catch (e) { /* ignore */ }
         for (const name of dex.missing) {
-            if (eggOn && this.eggTypeFor(name, highest)) return true;
+            if (eggOn && breedingOpen && this.eggTypeFor(name, highest)) return true;
             for (const evo of (evoMap[name] || [])) {
                 if (!evo || !evo.basePokemon || !this.inParty(evo.basePokemon)) continue;
                 if (evo.trigger === EvoTrigger.LEVEL) return true;          // auto-levels in the party
@@ -1914,6 +1939,7 @@ const GameplayBot = {
             const poke = PokemonHelper.getPokemonByName(name);
             const key = poke && poke.id > 0 ? Math.floor(poke.id) : -1;
             for (const dName of (key >= 0 && map[key]) || []) {
+                if (!this.dungeonInCurrentRegion(dName)) continue;
                 const g = this.dungeonGoalFor(dName);
                 if (g) return g;
             }
@@ -1945,6 +1971,23 @@ const GameplayBot = {
         this.dungeonSpawnCache = map;
         this.dungeonSpawnCacheAt = now;
         return map;
+    },
+
+    // Could the bot actually chain to this dungeon from the CURRENT region?
+    // Same-region dungeons qualify even while locked (the chain-walk covers
+    // their town gates); so does any dungeon whose region can't be resolved
+    // (conservative — keep the pre-gate behavior). Cross-region dens don't:
+    // while the dex gate keeps the player home they are unreachable, and a
+    // hunt goal pointing at one degrades into farming tokens for a dungeon
+    // that can never start (the Ivysaur/Max Lair stall).
+    dungeonInCurrentRegion(dName) {
+        try {
+            if (typeof GameConstants.getDungeonRegion === 'function') {
+                const r = GameConstants.getDungeonRegion(dName);
+                return r < 0 || r === this.c.region;
+            }
+        } catch (e) { /* ignore */ }
+        return true;
     },
 
     // Shared dungeon targeting: start the dungeon when possible; otherwise
