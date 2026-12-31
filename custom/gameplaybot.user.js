@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.5
+// @version       0.6.6
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -43,9 +43,9 @@
  *                      The bot also runs the random quest LIST lifecycle:
  *                      claim completed quests (QP income), begin workable
  *                      ones into free slots (actionable first, then by
- *                      reward), and recycle a dead or CLOGGED list —
- *                      slots full of undrivable, non-progressing quests
- *                      are refreshed so the QP income keeps flowing.
+ *                      reward), recycle a dead or CLOGGED list, and yield
+ *                      a den quest whose dungeon just failed — freeing its
+ *                      slot for the short workable quests in the list.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
  *                      gym challenges, and the bot grinds their unlock routes
@@ -55,7 +55,11 @@
  *                      hired), on a cooldown so it doesn't spam them. While
  *                      the Pokédex pipeline is grounded at home (eggs/stones
  *                      resolving), optional runs wait — the wallet saves for
- *                      the chain dungeon and the routes keep earning.
+ *                      the chain dungeon and the routes keep earning. A run
+ *                      whose pathfinding froze (timer + encounters + chests
+ *                      unchanged for 60s) is exited early instead of paying
+ *                      the 300s cap, and a den that just failed YIELDS its
+ *                      quest to the short workable ones sitting in the list.
  *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
  *                      EVs, Pokédex and quests) and assign balls to every
  *                      catch filter so no defeated Pokémon goes uncaptured.
@@ -105,7 +109,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.5';
+const GAMEPLAYBOT_VERSION = '0.6.6';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -213,6 +217,8 @@ const GameplayBot = {
     dungeonRunChain: false,     // the in-flight run belongs to the gym chain (vs. an optional run)
     dungeonFails: {},           // consecutive failed/never-started runs per dungeon
     dungeonSkipUntil: {},       // a dungeon that keeps failing is skipped for a while
+    dungeonRunSig: null,        // frozen-run watchdog: last run signature (timer+encounters+chests)
+    dungeonRunMovedAt: 0,       // frozen-run watchdog: when the signature last changed
     lastFingerprint: null,      // progress watchdog: last observable state snapshot
     lastProgressAt: 0,          // when the fingerprint last changed
     noProgressFor: 0,           // seconds since the last change (overlay)
@@ -809,6 +815,8 @@ const GameplayBot = {
                             this.dungeonRunActive = true;
                             this.dungeonEntered = true;
                             this.dungeonStartedAt = Date.now();
+                            this.dungeonRunSig = null;
+                            this.dungeonRunMovedAt = Date.now();
                             try { this.dungeonClearsAtStart = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(tn)](); } catch (e) { this.dungeonClearsAtStart = 0; }
                             this.logAction(`Adopted untracked ${tn} run`);
                             this.setAutoClick(true);
@@ -1190,7 +1198,9 @@ const GameplayBot = {
             let q = null;
             try { q = ql.curQuestObject(); } catch (e) { /* ignore */ }
             const goal = this.goalFromQuest(q);
-            if (goal) {
+            // A resting den yields here too: the next line's current quest
+            // gets its turn instead of re-entering the frozen run.
+            if (goal && !this.questGoalYields(goal)) {
                 goal.questLine = ql.name;
                 goal.via = 'quest-line';
                 try { goal.questText = q.customDescription || q.defaultDescription || q.constructor.name || ''; } catch (e) { /* ignore */ }
@@ -1201,13 +1211,33 @@ const GameplayBot = {
     },
 
     // Any in-progress quest from the random quest list (managed by Auto Quest
-    // Completer). Same dispatcher as quest lines.
+    // Completer). Same dispatcher as quest lines. A dungeon goal whose den
+    // just failed and is resting YIELDS to the next quest — the short
+    // workable ones the player sees sitting in the list (the Viridian
+    // Forest wedge: re-enter a frozen run while better quests wait).
     questListGoal() {
         for (const q of this.c.quests) {
             const goal = this.goalFromQuest(q);
-            if (goal) { goal.via = 'quest-list'; return goal; }
+            if (goal && !this.questGoalYields(goal)) { goal.via = 'quest-list'; return goal; }
         }
         return null;
+    },
+
+    // A dungeon goal (a run, or the token-farm fallback for one) whose
+    // dungeon has a failed run AND is inside its rest window (the run
+    // cooldown or the 2-fails skip) yields: the den is retried once the
+    // rest expires — by then the quests worked in between have grown the
+    // party. Clears reset the fail counter, so a winning dungeon never
+    // yields; the yield never outlives the rest window.
+    questGoalYields(g) {
+        if (!g) return false;
+        let dName = null;
+        if (g.type === 'dungeon') dName = g.dungeon;
+        else if (g.tokenFarm && g.chainDungeon) dName = g.chainDungeon;
+        if (!dName) return false;
+        if (!(this.dungeonFails[dName] || 0)) return false;
+        const now = Date.now();
+        return now < (this.dungeonSkipUntil[dName] || 0) || now < (this.dungeonCooldownUntil || 0);
     },
 
     /* ========================================= quest list lifecycle =======
@@ -1226,7 +1256,12 @@ const GameplayBot = {
      *     can ACT on first (goalFromQuest maps to a real goal RIGHT NOW),
      *     then by QP reward. Quest types whose activity switch is off —
      *     or the game still has locked — are skipped: a slot that can
-     *     never progress is a wasted slot,
+     *     never progress is a wasted slot. So is a slot spent on a den
+     *     that just failed and is resting (questGoalYields),
+     *   • quit a resting den quest when the slots are full and a short
+     *     workable quest waits in the list — the quit returns it to the
+     *     pool for its retry, and the slot goes to real work
+     *     (the Viridian Forest wedge),
      *   • recycle a dead OR clogged list (money-gated, rate-limited):
      *     nothing in progress and nothing workable left — or slots full
      *     of quests the bot can't drive whose progress hasn't moved for
@@ -1267,6 +1302,34 @@ const GameplayBot = {
                 this.logAction(`Started quest "${this.questLabel(q)}"${q.pointsReward ? ` — ${q.pointsReward} QP on claim` : ''}`);
             }
 
+            // 2b. Free a slot for the quests that ARE workable: when the
+            //     slots are full and the list holds an unstarted quest the
+            //     bot would begin, quit an in-progress quest that is just
+            //     yielding (a den resting after a failed run). The quit
+            //     quest returns to the list and rejoins the pool the
+            //     moment its rest expires — bestQuestToBegin skips
+            //     resting-den quests meanwhile, so it can't churn back
+            //     into the slot. (The player-visible case: short quests
+            //     sitting available while a frozen Viridian Forest run
+            //     holds the slot.)
+            try {
+                if (!qs.canStartNewQuest()) {
+                    const fresh = qs.questList() || [];
+                    const candidate = this.bestQuestToBegin(fresh);
+                    if (candidate >= 0) {
+                        for (const q of (qs.currentQuests() || [])) {
+                            const g = this.goalFromQuest(q);
+                            if (q && g && this.questGoalYields(g)) {
+                                const label = this.questLabel(q);
+                                q.quit();
+                                this.logAction(`Quit yielded quest "${label}" — freeing its slot for "${this.questLabel(fresh[candidate])}"`);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (e) { /* ignore */ }
+
             // 3. Stall tracking for the in-progress quests: a quest whose
             //    progress() hasn't moved for STALL_WINDOW has stopped
             //    earning — the long-tail list fillers (shinies, rare
@@ -1281,7 +1344,7 @@ const GameplayBot = {
             let allStalled = true;
             for (const q of (qs.currentQuests() || [])) {
                 if (!q) continue;
-                try { if (this.goalFromQuest(q)) anyActionable = true; } catch (e) { /* per-quest */ }
+                try { const g = this.goalFromQuest(q); if (g && !this.questGoalYields(g)) anyActionable = true; } catch (e) { /* per-quest */ }
                 let p = null;
                 try { p = (typeof q.progress === 'function') ? q.progress() : null; } catch (e) { /* per-quest */ }
                 const key = this.questKey(q);
@@ -1347,8 +1410,16 @@ const GameplayBot = {
                 if (gate && !this.settings[gate]) continue;
                 const canC = q.constructor.canComplete;
                 if (typeof canC === 'function' && !canC.call(q.constructor)) continue;
-                const actionable = this.goalFromQuest(q) !== null;
-                const score = (actionable ? 0 : 1e12) - (q.pointsReward || 0);
+                const g = this.goalFromQuest(q);
+                // A resting den quest (just failed, inside its rest window)
+                // is NOT begun: its goal yields in questListGoal too, so a
+                // slot spent on it is a slot wasted until the rest expires
+                // — and the slot-freeing quit in questListPass can't churn
+                // (quit → re-begin the same quest → fail → quit…). It
+                // rejoins the pool the moment its rest expires and the
+                // party has grown on the quests worked in between.
+                if (g && this.questGoalYields(g)) continue;
+                const score = (g !== null ? 0 : 1e12) - (q.pointsReward || 0);
                 if (bestScore === null || score < bestScore) { bestScore = score; best = i; }
             } catch (e) { /* per-quest */ }
         }
@@ -2291,6 +2362,8 @@ const GameplayBot = {
         this.dungeonEntered = false;
         this.dungeonRunChain = !!(this.goal && this.goal.via === 'gym-prep');
         this.dungeonStartedAt = Date.now();
+        this.dungeonRunSig = null;              // re-arm the frozen-run window
+        this.dungeonRunMovedAt = Date.now();
         try { this.dungeonClearsAtStart = App.game.statistics.dungeonsCleared[GameConstants.getDungeonIndex(dName)](); } catch (e) { this.dungeonClearsAtStart = 0; }
         this.dungeonCooldownUntil = Date.now() + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
         try {
@@ -2350,10 +2423,17 @@ const GameplayBot = {
             this.dungeonEntered = true;
             // The dungeon timer only advances when the player MOVES, so a
             // stalled run (frozen pathfinding, hung catch animation) never
-            // ends by itself and the bot would hold it forever. Wall-clock
-            // cap: force the exit like a manual leave; the cooldown then
-            // paces the retry while other goals grind in the meantime.
-            if (now - this.dungeonStartedAt > 300 * GameConstants.SECOND) {
+            // ends by itself and the bot would hold it forever. Two exits:
+            //   • FROZEN — the run's signature (timer + encounters +
+            //     chests) hasn't changed for FROZEN_WINDOW and nothing is
+            //     being fought: EAC's pathfinding hung. Exit NOW instead
+            //     of paying the 300s cap every time (the Viridian Forest
+            //     wedge: five minutes of staring at a 59s timer).
+            //   • CAP — the wall-clock backstop for a slow-but-moving run.
+            // Both force the exit like a manual leave; the cooldown and
+            // the fail counter then pace the retry while other goals —
+            // and the quests that pay them — grind in the meantime.
+            if (this.dungeonFrozenExit(now) || now - this.dungeonStartedAt > 300 * GameConstants.SECOND) {
                 let tl = -1;
                 try { tl = Math.round(DungeonRunner.timeLeft() / 1000); } catch (e) { /* ignore */ }
                 this.logAction(`${this.activeDungeonName} run stalled (${tl}s left) — forcing exit`);
@@ -2435,6 +2515,27 @@ const GameplayBot = {
             this.notify('warning', 'Dungeon skipped', `<b>${dName}</b> failed ${fails} times — skipping it for 10 minutes and doing something else.`);
             this.logAction(`${dName} failed ${fails}× — skipped for 10 min`);
         }
+    },
+
+    // True when the active run's signature (timeLeft + encounters +
+    // chests) has been unchanged for FROZEN_WINDOW and no battle or catch
+    // is in flight — EAC's pathfinding hung and the run will never move.
+    // A moving run (or a live battle, whose clicks may be slow but alive)
+    // resets the window every tick; the 300s cap in trackDungeon stays
+    // as the backstop for battles that hang instead.
+    dungeonFrozenExit(now) {
+        const FROZEN_WINDOW = 60 * GameConstants.SECOND;
+        try {
+            let inBattle = false;
+            try { inBattle = DungeonRunner.fighting() || DungeonBattle.catching(); } catch (e) { /* ignore */ }
+            const sig = `${DungeonRunner.timeLeft()}|${DungeonRunner.encountersWon()}|${DungeonRunner.chestsOpened()}`;
+            if (inBattle || sig !== this.dungeonRunSig) {
+                this.dungeonRunSig = sig;
+                this.dungeonRunMovedAt = now;
+                return false;
+            }
+            return now - (this.dungeonRunMovedAt || now) >= FROZEN_WINDOW;
+        } catch (e) { return false; }
     },
 
     trackTempBattle(gs) {
