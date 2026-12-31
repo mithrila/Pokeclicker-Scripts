@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.5.2
+// @version       0.6.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -68,6 +68,14 @@
  *                      Their states are surfaced on the status overlay, and the
  *                      frontier/safari game states are handled by those
  *                      scripts (best-effort clicking otherwise).
+ *    7. Pokédex hunt : complete the regional dex before traveling. Route and
+ *                      dungeon passes catch wild natives; the HATCHERY passes
+ *                      fill the rest — egg items for natives that only hatch,
+ *                      evolution stones (and catching the prevolution) for
+ *                      natives reached by evolving, breeding the adult for
+ *                      babies, and mine-and-revive for fossils. While any of
+ *                      those sources is still resolving the blimp stays
+ *                      grounded and the bot keeps playing at home.
  *
  *  A ~1s decision tick evaluates a priority-ordered goal and executes it
  *  idempotently. A small status overlay + a Scripts settings tab are provided.
@@ -75,7 +83,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.5.2';
+const GAMEPLAYBOT_VERSION = '0.6.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -92,6 +100,8 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     ballKeep: 1000,        // minimum Poké Balls to keep
     ballBatch: 1000,       // how many to buy per restock
     pokedexFirst: true,    // hunt missing regional dex Pokémon before traveling
+    doEggHunt: true,       // buy/stock eggs for missing dex natives that hatch from them
+    doEvoHunt: true,       // trigger evolutions (and catch prevolutions) for missing dex natives
     // P2 — activity orchestration (master switches for the existing
     // activity scripts; see GAMEPLAYBOT_ACTIVITIES)
     doFarm: true,          // Simple Auto Farmer: plant/harvest/replant
@@ -117,6 +127,8 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
     { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
     { key: 'pokedexFirst',    label: 'Pokédex first (hunt missing before travel)', type: 'bool' },
+    { key: 'doEggHunt',       label: 'Egg hunt (stock eggs for missing dex natives)', type: 'bool' },
+    { key: 'doEvoHunt',       label: 'Evolution hunt (trigger evos / catch prevolutions)', type: 'bool' },
     { key: 'doFarm',          label: 'Farm automation (Simple Auto Farmer)',        type: 'bool' },
     { key: 'doMine',          label: 'Mine automation (Enhanced Auto Mine)',        type: 'bool' },
     { key: 'doHatchery',      label: 'Hatchery automation (Enhanced Auto Hatchery)', type: 'bool' },
@@ -142,11 +154,16 @@ const GAMEPLAYBOT_ACTIVITIES = [
     { key: 'doMine',         script: 'enhancedautomine',     label: 'Mine',
         toggles: [['autoMineState', true], ['autoSellTreasure', true]] },
     { key: 'doHatchery',     script: 'enhancedautohatchery', label: 'Hatchery',
-        toggles: [['autoHatchState', true], ['pokerusModeState', true]] },
+        toggles: [['autoHatchState', true], ['autoEgg', true], ['autoFossil', true], ['pokerusModeState', true]] },
     { key: 'doFrontier',     script: 'autobattlefrontier',   label: 'Frontier' },
     { key: 'doSafari',       script: 'autosafarizone',       label: 'Safari' },
     { key: 'doPokerus',      script: 'perkypokeruspandemic', label: 'PKRS' },
 ];
+
+// How many of each needed egg item to keep in stock. The hatchery consumes an
+// egg per placement; the bot re-tops between ticks, so a small buffer keeps the
+// pipeline flowing without draining quest points.
+const GAMEPLAYBOT_EGG_BUFFER = 2;
 
 /* --------------------------------------------------------------------- bot */
 
@@ -155,6 +172,7 @@ const GameplayBot = {
     settings: {},
     running: true,
     goal: null,
+    dexHoldHint: null,        // overlay note: why the blimp is grounded (dex sources resolving)
     c: {},                    // per-tick cached game state
     tickCount: 0,
     recentActions: [],
@@ -318,6 +336,12 @@ const GameplayBot = {
             this.trackTempBattle(gs);
 
             if (this.settings.doShopping) this.maybeShop();
+
+            // Pokédex supply passes: keep the hatchery stocked with eggs and
+            // fire available evolution stones while the regional dex is
+            // incomplete. Time-based machinery — runs every tick regardless
+            // of the blimp's readiness or the current goal.
+            this.dexSupplyPass();
 
             this.maintainGoal(gs);
             this.executeGoal(gs);
@@ -643,7 +667,14 @@ const GameplayBot = {
                 const dex = this.dexStatus();
                 const dexBlocks = (dex.active || this.settings.pokedexFirst) && !dex.complete;
                 const hunt = (dexBlocks && this.travelOtherwiseReady()) ? this.dexHuntGoal(dex) : null;
-                if (MapHelper.ableToTravel() && !hunt) return { type: 'travel' };
+                // Hold the blimp while any miss still has a WORKABLE source —
+                // a route/dungeon/source hunt goal, or a soft source that
+                // resolves with time (incubating eggs, an in-party prevolution
+                // awaiting its level/stone, a breeding adult, a fossil the
+                // hatchery will revive). Only a complete dex — or misses with
+                // no source at all (event/gift) — lets the bot travel.
+                const pending = dexBlocks && this.dexSourcePending(dex);
+                if (MapHelper.ableToTravel() && !hunt && !pending) return { type: 'travel' };
                 if (hunt) return hunt;
             } catch (e) { /* ignore */ }
         }
@@ -1442,8 +1473,10 @@ const GameplayBot = {
     // every defeat is a capture attempt, so the dex fills as we play.
     // Pass 2 covers the Pokédex challenge's favorite trick: natives the
     // game HIDES in dungeons (no route spawn at all) — those become a
-    // dungeon goal via the full chain-walk (town gates, tokens).
-    // Only truly source-less misses (event/gift) fall through to travel.
+    // dungeon goal via the full chain-walk (town gates, tokens). Pass 3
+    // covers natives whose SOURCE is an evolution prevolution or a
+    // breeding adult — hunt that source instead. Only truly source-less
+    // misses (event/gift) fall through to travel.
     dexHuntGoal(dex) {
         for (const name of dex.missing) {
             const target = this.findRouteForPokemon(name);
@@ -1460,6 +1493,272 @@ const GameplayBot = {
                 }
             } catch (e) { /* ignore */ }
         }
+        // Pass 3: natives whose SOURCE is an evolution prevolution or a
+        // breeding adult (no route/dungeon spawn of their own) — hunt that
+        // source so it can be caught, then evolved/bred into the native.
+        const sg = this.dexSourceHuntGoal(dex);
+        if (sg) return sg;
+        return null;
+    },
+
+    /* ============================================ Pokédex supply passes ===
+     * Natives the route/dungeon passes can't reach come from the HATCHERY
+     * and EVOLUTION machinery instead:
+     *
+     *   • Eggs       — an egg ITEM (quest points) hatches a regional pool;
+     *                  the type picks the pool, the player's highest region
+     *                  decides which regions are in it. Buy + stock the type,
+     *                  Enhanced Auto Hatchery (autoEgg) places it, and
+     *                  whatever hatches lands in the party and the dex.
+     *   • Evolution  — a STONE evolution fires as soon as the stone is stocked
+     *                  and the prevolution is in the party; a LEVEL evolution
+     *                  fires automatically on level-up. The prevolution itself
+     *                  is hunted (route/dungeon) when it is still missing.
+     *   • Breeding   — baby Pokémon come from breeding their adult form
+     *                  (level 100); the hatchery's breeding loop (autoHatchMon)
+     *                  does it once the adult is caught and leveled.
+     *   • Fossils    — dug by the mine, revived by the hatchery (autoFossil).
+     *
+     * dexSupplyPass() runs the buy/trigger SIDE EFFECTS every tick while the
+     * dex gate bites (independent of travel readiness); dexSourcePending()
+     * keeps the blimp grounded while those sources are still resolving; and
+     * dexSourceHuntGoal() redirects grinding to catch a missing source.
+     * ==================================================================== */
+
+    dexSupplyPass() {
+        try {
+            if (!this.dexBlocksCross()) { this.dexHoldHint = null; return; }
+            const dex = this.dexStatus();
+            if (this.settings.doEggHunt) this.dexEggPass(dex);
+            if (this.settings.doEvoHunt) this.dexEvolvePass(dex);
+            // Surface WHY the blimp stays grounded while sources resolve —
+            // the overlay's "no hunt goal but not traveling" otherwise looks
+            // like a wedge to the player.
+            this.dexHoldHint = this.dexSourcePending(dex) ? 'dex gate: eggs/evolutions/fossils resolving at home' : null;
+        } catch (e) { this.logError(e, 'dexSupplyPass'); }
+    },
+
+    // Buy + stock an egg item for every missing native that hatches from one.
+    // Pure side effect: the travel gate already holds the blimp until the
+    // native hatches, so there is nothing to block on — the hatchery does the
+    // waiting. Keeps a small buffer so placements never run dry between ticks.
+    dexEggPass(dex) {
+        if (!this.settings.doHatchery) return;            // no hatchery -> nobody places eggs
+        try { if (!App.game.breeding.canAccess()) return; } catch (e) { return; }
+        let highest = 0;
+        try { highest = player.highestRegion(); } catch (e) { return; }
+        for (const name of dex.missing) {
+            const eggName = this.eggTypeFor(name, highest);
+            if (!eggName) continue;                        // not hatchable from an egg item
+            const item = ItemList[eggName];
+            if (!item) continue;
+            let owned = 0;
+            try { owned = player.itemList[eggName](); } catch (e) { continue; }
+            if (owned >= GAMEPLAYBOT_EGG_BUFFER) continue;
+            try {
+                const want = GAMEPLAYBOT_EGG_BUFFER - owned;
+                if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) continue;
+                item.buy(want);
+                this.logAction(`Bought ${want} × ${item.displayName || eggName} — dex hunt for ${name}`);
+            } catch (e) { this.logError(e, 'dexEggPass'); }
+        }
+    },
+
+    // Which egg ITEM type can hatch `name` at the player's highest region?
+    // hatchList[type][region] lists that region's natives for that type; an
+    // egg placed now pools regions 0..highestRegion. Returns the ItemList key
+    // (e.g. 'Fire_egg') or null. The EggItemType reverse map works for both
+    // numeric and string enums, so this survives a future enum change.
+    eggTypeFor(name, highest) {
+        try {
+            const hl = App.game.breeding.hatchList;
+            for (const key in hl) {
+                const eggName = GameConstants.EggItemType[key];
+                if (!eggName) continue;
+                const byRegion = hl[key] || [];
+                for (let r = 0; r <= highest && r < byRegion.length; r++) {
+                    const list = byRegion[r];
+                    if (list && list.indexOf(name) >= 0) return eggName;
+                }
+            }
+        } catch (e) { this.logError(e, 'eggTypeFor'); }
+        return null;
+    },
+
+    // Trigger every available STONE evolution for missing natives whose
+    // prevolution is in the party (buying the stone with quest points if the
+    // bag is empty). LEVEL evolutions need no action — they fire on level-up.
+    // Pure side effect; the catch-the-prevolution goal lives in dexSourceHuntGoal.
+    dexEvolvePass(dex) {
+        const map = this.prevolutionMap();
+        for (const name of dex.missing) {
+            for (const evo of (map[name] || [])) {
+                if (!evo || evo.trigger !== EvoTrigger.STONE) continue;
+                const base = evo.basePokemon;
+                if (!base || !this.inParty(base)) continue;   // not in party — the catch hunt gets it
+                this.triggerStoneEvolution(base, evo, name);
+            }
+        }
+    },
+
+    triggerStoneEvolution(base, evo, name) {
+        const stoneName = GameConstants.StoneType[evo.stone];
+        const item = ItemList[stoneName];
+        if (!item) return;
+        let owned = 0;
+        try { owned = player.itemList[stoneName](); } catch (e) { return; }
+        if (owned <= 0) {
+            try {
+                if (typeof item.isAvailable === 'function' && !item.isAvailable()) return;
+                if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(1), item.currency))) return;
+                item.buy(1);
+                owned = player.itemList[stoneName]();
+            } catch (e) { this.logError(e, 'buyStone'); return; }
+        }
+        if (owned <= 0) return;
+        let p = null;
+        try { p = App.game.party.getPokemonByName(base); } catch (e) { return; }
+        if (!p || typeof p.canUseStone !== 'function' || !p.canUseStone(evo.stone)) return;
+        try {
+            // useStone -> EvolutionHandler.evolve returns whether the result was
+            // SHINY, not whether it succeeded — a plain (non-shiny) evolution
+            // returns false. canUseStone already passed the restrictions and the
+            // evolved native is in an unlocked region, so the evolution fires;
+            // consume the stone regardless (the game's own UI does the same).
+            p.useStone(evo.stone);
+            player.loseItem(stoneName, 1);
+            this.logAction(`Used ${item.displayName || stoneName} — ${base} evolved into ${name}`);
+        } catch (e) { this.logError(e, 'triggerStoneEvolution'); }
+    },
+
+    // evolvedPokemon -> EvoData[] across the whole (static) Pokémon list.
+    // Cached for the session. Powers the evolution + breeding source logic
+    // without depending on PokemonLocations' userscript surface.
+    prevolutionMap() {
+        if (this._prevolutionMap) return this._prevolutionMap;
+        const map = {};
+        try {
+            for (const p of pokemonList) {
+                if (!p || !p.evolutions) continue;
+                for (const evo of p.evolutions) {
+                    if (!evo || !evo.evolvedPokemon) continue;
+                    (map[evo.evolvedPokemon] = map[evo.evolvedPokemon] || []).push(evo);
+                }
+            }
+        } catch (e) { this.logError(e, 'prevolutionMap'); }
+        this._prevolutionMap = map;
+        return map;
+    },
+
+    // baby -> adult. pokemonBabyPrevolutionMap maps adult -> baby (breeding an
+    // adult produces its baby); inverted once so the hunt can ask "which adult
+    // do I breed for this baby?".
+    babyAdultMap() {
+        if (this._babyAdultMap) return this._babyAdultMap;
+        const m = {};
+        try {
+            for (const adult in pokemonBabyPrevolutionMap) {
+                const baby = pokemonBabyPrevolutionMap[adult];
+                if (baby && !m[baby]) m[baby] = adult;
+            }
+        } catch (e) { this.logError(e, 'babyAdultMap'); }
+        this._babyAdultMap = m;
+        return m;
+    },
+
+    // Pokémon name -> true if some underground trade deal revives it from a
+    // fossil (a GenericDeal profit with an item cost). Cached. Fossils are dug
+    // by the mine and revived by the hatchery (autoFossil); this only tells the
+    // travel gate that a fossil native is still workable at home.
+    fossilMap() {
+        if (this._fossilMap) return this._fossilMap;
+        const m = {};
+        try {
+            if (typeof GenericDeal !== 'undefined' && GenericDeal.list) {
+                for (const shopId in GenericDeal.list) {
+                    const raw = GenericDeal.list[shopId];
+                    const deals = (typeof ko !== 'undefined' && ko.unwrap) ? (ko.unwrap(raw) || []) : (raw || []);
+                    for (const deal of (deals || [])) {
+                        const costs = deal.costs || [];
+                        if (!costs.some((c) => c && c.item)) continue;   // not a trade deal
+                        for (const profit of (deal.profits || [])) {
+                            if (profit && profit.item && profit.item.name) m[profit.item.name] = true;
+                        }
+                    }
+                }
+            }
+        } catch (e) { this.logError(e, 'fossilMap'); }
+        this._fossilMap = m;
+        return m;
+    },
+
+    inParty(name) {
+        try { return !!App.game.party.getPokemonByName(name); } catch (e) { return false; }
+    },
+
+    // True while any missing native still has a WORKABLE source given the
+    // current settings — an egg to buy/hatch, an in-party prevolution awaiting
+    // its level/stone, a breeding adult, or a fossil the hatchery will revive.
+    // While this holds, the blimp stays grounded even with no hunt goal: the
+    // bot keeps playing at home (leveling prevolutions, earning QP) instead of
+    // traveling with a gap it could still fill.
+    dexSourcePending(dex) {
+        const eggOn = this.settings.doEggHunt && this.settings.doHatchery;
+        const evoOn = this.settings.doEvoHunt;
+        const breedOn = this.settings.doHatchery;
+        const evoMap = this.prevolutionMap();
+        const babyMap = this.babyAdultMap();
+        const fossils = this.fossilMap();
+        let highest = 0;
+        try { highest = player.highestRegion(); } catch (e) { /* ignore */ }
+        for (const name of dex.missing) {
+            if (eggOn && this.eggTypeFor(name, highest)) return true;
+            for (const evo of (evoMap[name] || [])) {
+                if (!evo || !evo.basePokemon || !this.inParty(evo.basePokemon)) continue;
+                if (evo.trigger === EvoTrigger.LEVEL) return true;          // auto-levels in the party
+                if (evo.trigger === EvoTrigger.STONE && evoOn) return true; // the bot triggers it
+            }
+            if (breedOn && babyMap[name] && this.inParty(babyMap[name])) return true;
+            if (this.settings.doHatchery && fossils[name]) return true;        // mine + revive at home
+        }
+        return false;
+    },
+
+    // A missing native with no route/dungeon spawn of its own comes from an
+    // evolution prevolution or a breeding adult. Hunt whichever source is
+    // still missing or not in the party (route, then dungeon). The trigger /
+    // breed side effects live in dexEvolvePass and the hatchery — this only
+    // returns the catch goal.
+    dexSourceHuntGoal(dex) {
+        const evoMap = this.prevolutionMap();
+        const babyMap = this.babyAdultMap();
+        for (const name of dex.missing) {
+            const sources = [];
+            for (const evo of (evoMap[name] || [])) if (evo && evo.basePokemon) sources.push(evo.basePokemon);
+            if (babyMap[name]) sources.push(babyMap[name]);
+            for (const src of sources) {
+                if (this.inParty(src)) continue;            // in party — trigger/level/breed handles it
+                const g = this.huntSourceGoal(src);
+                if (g) { g.via = 'pokedex'; g.huntName = src; g.evoFor = name; return g; }
+            }
+        }
+        return null;
+    },
+
+    // Route, then dungeon, goal to CATCH a Pokémon (an evolution prevolution
+    // or a breeding adult). Mirrors the dex hunt's own route/dungeon passes.
+    huntSourceGoal(name) {
+        const r = this.findRouteForPokemon(name);
+        if (r) return { type: 'route', route: r.route, region: r.region };
+        const map = this.dungeonSpawnMap();
+        try {
+            const poke = PokemonHelper.getPokemonByName(name);
+            const key = poke && poke.id > 0 ? Math.floor(poke.id) : -1;
+            for (const dName of (key >= 0 && map[key]) || []) {
+                const g = this.dungeonGoalFor(dName);
+                if (g) return g;
+            }
+        } catch (e) { /* ignore */ }
         return null;
     },
 
@@ -1959,11 +2258,11 @@ const GameplayBot = {
         switch (g.type) {
             case 'wait': base = `Waiting (${g.reason || 'idle'})`; break;
             case 'gym': base = `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`; break;
-            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon${g.via ? ` [${g.via}${g.purpose ? `: ${g.purpose}` : ''}]` : ''}`; break;
+            case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon${g.via ? ` [${g.via}${g.purpose ? `: ${g.purpose}` : ''}]` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}`; break;
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
-            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}`; break;
+            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}`; break;
             default: base = g.type; break;
         }
         return g.questLine ? `${base} · ${g.questLine}` : base;
@@ -1999,6 +2298,7 @@ const GameplayBot = {
                 goalText += `  · dex ${dex.caught}/${dex.total}`;
             }
         } catch (e) { /* ignore */ }
+        if (this.dexHoldHint) goalText += `  · ${this.dexHoldHint}`;
         if (this.noProgressFor >= 60 && this.goal && this.goal.type !== 'wait') {
             goalText += `  ⏸ ${this.noProgressFor}s no progress`;
         }
