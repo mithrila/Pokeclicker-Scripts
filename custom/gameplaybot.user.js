@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.3
+// @version       0.6.4
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -84,9 +84,15 @@
  *                      excluded — not worth the QP), evolution stones (and
  *                      catching the prevolution) for natives reached by
  *                      evolving, breeding the adult for babies, and
- *                      mine-and-revive for fossils. While any of those
- *                      sources is still resolving the blimp stays grounded
- *                      and the bot keeps playing at home.
+ *                      mine-and-revive for fossils. Evolution sources are
+ *                      followed TRANSITIVELY to the closest catchable
+ *                      ancestor (Nidoking -> Nidorino -> Nidoran(M), which
+ *                      spawns on Route 3), and the pipeline reports its
+ *                      SPECIFIC blocker — a dry QP wallet, a stone shop not
+ *                      stocked yet — on the overlay and in the Log Book
+ *                      instead of grinding silently on a generic note.
+ *                      While any of those sources is still resolving the
+ *                      blimp stays grounded and the bot keeps playing at home.
  *
  *  A ~1s decision tick evaluates a priority-ordered goal and executes it
  *  idempotently. A small status overlay + a Scripts settings tab are provided.
@@ -94,7 +100,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.3';
+const GAMEPLAYBOT_VERSION = '0.6.4';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -183,7 +189,9 @@ const GameplayBot = {
     settings: {},
     running: true,
     goal: null,
-    dexHoldHint: null,        // overlay note: why the blimp is grounded (dex sources resolving)
+    dexHoldHint: null,        // overlay note: why the blimp is grounded (specific blocker or generic)
+    lastDexBlockNote: null,   // last note value (change detection for the log)
+    lastDexBlockNoteAt: 0,    // throttle for the note's log entry
     c: {},                    // per-tick cached game state
     tickCount: 0,
     recentActions: [],
@@ -1703,14 +1711,29 @@ const GameplayBot = {
 
     dexSupplyPass() {
         try {
-            if (!this.dexBlocksCross()) { this.dexHoldHint = null; return; }
+            if (!this.dexBlocksCross()) { this.dexHoldHint = null; this.lastDexBlockNote = null; return; }
             const dex = this.dexStatus();
-            if (this.settings.doEggHunt) this.dexEggPass(dex);
-            if (this.settings.doEvoHunt) this.dexEvolvePass(dex);
-            // Surface WHY the blimp stays grounded while sources resolve —
-            // the overlay's "no hunt goal but not traveling" otherwise looks
-            // like a wedge to the player.
-            this.dexHoldHint = this.dexSourcePending(dex) ? 'dex gate: eggs/evolutions/fossils resolving at home' : null;
+            // The passes report their SPECIFIC blocker (a dry wallet, a shop
+            // that doesn't stock the stone yet) instead of the blimp sitting
+            // on a generic "resolving at home" note — "grinding forever to
+            // hatch eggs it didn't have" is only visible when the bot says
+            // what the eggs cost and what the wallet holds.
+            let note = null;
+            if (this.settings.doEggHunt) note = this.dexEggPass(dex) || note;
+            if (this.settings.doEvoHunt) note = this.dexEvolvePass(dex) || note;
+            this.dexHoldHint = this.dexSourcePending(dex)
+                ? (note || 'dex gate: eggs/evolutions/fossils resolving at home')
+                : null;
+            // A NEW blocker lands in the Log Book, throttled so a persistent
+            // constraint doesn't spam the stream.
+            if (note !== this.lastDexBlockNote) {
+                const now = Date.now();
+                if (note && (!this.lastDexBlockNoteAt || now - this.lastDexBlockNoteAt >= 5 * GameConstants.MINUTE)) {
+                    this.lastDexBlockNoteAt = now;
+                    this.logAction(`Dex hold: ${note}`);
+                }
+                this.lastDexBlockNote = note;
+            }
         } catch (e) { this.logError(e, 'dexSupplyPass'); }
     },
 
@@ -1718,11 +1741,14 @@ const GameplayBot = {
     // Pure side effect: the travel gate already holds the blimp until the
     // native hatches, so there is nothing to block on — the hatchery does the
     // waiting. Keeps a small buffer so placements never run dry between ticks.
+    // Returns a blocker note ("Grass_egg needs 1000 QP — wallet holds 340")
+    // when the wallet is the constraint, so the overlay/Log Book can say why
+    // the pipeline is dry instead of the bot silently grinding.
     dexEggPass(dex) {
-        if (!this.settings.doHatchery) return;            // no hatchery -> nobody places eggs
-        try { if (!App.game.breeding.canAccess()) return; } catch (e) { return; }
+        if (!this.settings.doHatchery) return null;         // no hatchery -> nobody places eggs
+        try { if (!App.game.breeding.canAccess()) return null; } catch (e) { return null; }
         let highest = 0;
-        try { highest = player.highestRegion(); } catch (e) { return; }
+        try { highest = player.highestRegion(); } catch (e) { return null; }
         for (const name of dex.missing) {
             const eggName = this.eggTypeFor(name, highest);
             if (!eggName) continue;                        // not hatchable from an egg item
@@ -1733,11 +1759,35 @@ const GameplayBot = {
             if (owned >= GAMEPLAYBOT_EGG_BUFFER) continue;
             try {
                 const want = GAMEPLAYBOT_EGG_BUFFER - owned;
-                if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) continue;
+                const cost = new Amount(item.totalPrice(want), item.currency);
+                if (!App.game.wallet.hasAmount(cost)) {
+                    return `${want} × ${item.displayName || eggName} for ${this.fmt(cost.amount)} ${this.currencyLabel(item.currency)} — wallet holds ${this.fmt(this.walletFor(item.currency))}`;
+                }
                 item.buy(want);
                 this.logAction(`Bought ${want} × ${item.displayName || eggName} — dex hunt for ${name}`);
             } catch (e) { this.logError(e, 'dexEggPass'); }
         }
+        return null;
+    },
+
+    // Wallet amount for a currency, for blocker notes.
+    walletFor(currency) {
+        try {
+            if (currency === GameConstants.Currency.questPoint) return this.c.questPoints;
+            if (currency === GameConstants.Currency.money) return this.c.money;
+            if (currency === GameConstants.Currency.dungeonToken) return this.c.tokens;
+            return 0;
+        } catch (e) { return 0; }
+    },
+
+    // Human label for a Currency enum value ("questPoint" -> "quest points").
+    currencyLabel(currency) {
+        try {
+            const n = GameConstants.Currency[currency];
+            if (n === 'questPoint') return 'quest points';
+            if (n) return n.replace(/([A-Z])/g, ' $1').toLowerCase();
+        } catch (e) { /* ignore */ }
+        return 'coins';
     },
 
     // Which egg ITEM type can hatch `name` at the player's highest region?
@@ -1765,39 +1815,53 @@ const GameplayBot = {
     },
 
     // Trigger every available STONE evolution for missing natives whose
-    // prevolution is in the party (buying the stone with quest points if the
-    // bag is empty). LEVEL evolutions need no action — they fire on level-up.
-    // Pure side effect; the catch-the-prevolution goal lives in dexSourceHuntGoal.
+    // prevolution is in the party (buying the stone if the bag is empty).
+    // LEVEL evolutions need no action — they fire on level-up.
+    // Pure side effect; the catch hunt for the prevolution lives in
+    // dexSourceHuntGoal. Returns a blocker note when a stone evolution is
+    // waiting on a shop or the wallet — the silent version of this was the
+    // Nidoking wedge: Nidorino in the party, the Moon Stone shop not
+    // stocked yet, and the blimp grounded on an invisible constraint.
     dexEvolvePass(dex) {
         const map = this.prevolutionMap();
+        let note = null;
         for (const name of dex.missing) {
             for (const evo of (map[name] || [])) {
                 if (!evo || evo.trigger !== EvoTrigger.STONE) continue;
                 const base = evo.basePokemon;
                 if (!base || !this.inParty(base)) continue;   // not in party — the catch hunt gets it
-                this.triggerStoneEvolution(base, evo, name);
+                const n = this.triggerStoneEvolution(base, evo, name);
+                if (n && !note) note = n;
             }
         }
+        return note;
     },
 
+    // Returns a blocker note string when the evolution could NOT fire
+    // (stone unobtainable), null otherwise.
     triggerStoneEvolution(base, evo, name) {
         const stoneName = GameConstants.StoneType[evo.stone];
         const item = ItemList[stoneName];
-        if (!item) return;
+        if (!item) return null;
         let owned = 0;
-        try { owned = player.itemList[stoneName](); } catch (e) { return; }
+        try { owned = player.itemList[stoneName](); } catch (e) { return null; }
         if (owned <= 0) {
+            const stoneLabel = item.displayName || stoneName;
             try {
-                if (typeof item.isAvailable === 'function' && !item.isAvailable()) return;
-                if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(1), item.currency))) return;
+                if (typeof item.isAvailable === 'function' && !item.isAvailable()) {
+                    return `${name} needs a ${stoneLabel} — no shop stocks it here yet`;
+                }
+                if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(1), item.currency))) {
+                    return `${name} needs a ${stoneLabel} — ${this.fmt(item.totalPrice(1))} ${this.currencyLabel(item.currency)}, wallet holds ${this.fmt(this.walletFor(item.currency))}`;
+                }
                 item.buy(1);
                 owned = player.itemList[stoneName]();
-            } catch (e) { this.logError(e, 'buyStone'); return; }
+            } catch (e) { this.logError(e, 'buyStone'); return null; }
         }
-        if (owned <= 0) return;
+        if (owned <= 0) return null;
         let p = null;
-        try { p = App.game.party.getPokemonByName(base); } catch (e) { return; }
-        if (!p || typeof p.canUseStone !== 'function' || !p.canUseStone(evo.stone)) return;
+        try { p = App.game.party.getPokemonByName(base); } catch (e) { return null; }
+        if (!p || typeof p.canUseStone !== 'function' || !p.canUseStone(evo.stone)) return null;
         try {
             // useStone -> EvolutionHandler.evolve returns whether the result was
             // SHINY, not whether it succeeded — a plain (non-shiny) evolution
@@ -1808,6 +1872,7 @@ const GameplayBot = {
             player.loseItem(stoneName, 1);
             this.logAction(`Used ${item.displayName || stoneName} — ${base} evolved into ${name}`);
         } catch (e) { this.logError(e, 'triggerStoneEvolution'); }
+        return null;
     },
 
     // evolvedPokemon -> EvoData[] across the whole (static) Pokémon list.
@@ -1913,20 +1978,46 @@ const GameplayBot = {
     // still missing or not in the party (route, then dungeon). The trigger /
     // breed side effects live in dexEvolvePass and the hatchery — this only
     // returns the catch goal.
+    //
+    // The source walk is TRANSITIVE (v0.6.4): a missing native's chain is
+    // followed to the closest CATCHABLE ancestor. Nidoking has no route and
+    // no dungeon — its chain is Nidorino (also uncatchable: no route, no
+    // dungeon) -> Nidoran(M), which spawns on Kanto Route 3. Hunting only
+    // the immediate prevolution left the walk empty and the native "hung"
+    // on whatever route the grind defaulted to; now the goal names the
+    // ancestor that actually fills the dex: "hunting Nidoran(M) -> Nidoking".
+    // A chain link already IN the party stops the walk — that member's
+    // level/stone/breed trigger resolves the native (dexSourcePending holds
+    // the blimp; the egg/stone notes explain the wait).
     dexSourceHuntGoal(dex) {
         const evoMap = this.prevolutionMap();
         const babyMap = this.babyAdultMap();
         for (const name of dex.missing) {
-            const sources = [];
-            for (const evo of (evoMap[name] || [])) if (evo && evo.basePokemon) sources.push(evo.basePokemon);
-            if (babyMap[name]) sources.push(babyMap[name]);
-            for (const src of sources) {
-                if (this.inParty(src)) continue;            // in party — trigger/level/breed handles it
+            for (const src of this.sourceChain(name, evoMap, babyMap)) {
+                if (this.inParty(src)) break;               // in party — trigger/level/breed handles it
                 const g = this.huntSourceGoal(src);
                 if (g) { g.via = 'pokedex'; g.huntName = src; g.evoFor = name; return g; }
             }
         }
         return null;
+    },
+
+    // name's source ancestors, closest first: prevolution chains followed
+    // recursively, plus the breeding adult. Cycle-safe.
+    sourceChain(name, evoMap, babyMap, seen) {
+        seen = seen || new Set();
+        if (seen.has(name)) return [];
+        seen.add(name);
+        const out = [];
+        for (const evo of (evoMap[name] || [])) {
+            if (!evo || !evo.basePokemon) continue;
+            if (out.indexOf(evo.basePokemon) < 0) out.push(evo.basePokemon);
+            for (const deeper of this.sourceChain(evo.basePokemon, evoMap, babyMap, seen)) {
+                if (out.indexOf(deeper) < 0) out.push(deeper);
+            }
+        }
+        if (babyMap[name] && out.indexOf(babyMap[name]) < 0) out.push(babyMap[name]);
+        return out;
     },
 
     // Route, then dungeon, goal to CATCH a Pokémon (an evolution prevolution
