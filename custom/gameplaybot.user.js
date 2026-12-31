@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.1
+// @version       0.6.2
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -40,6 +40,10 @@
  *                      NPCs, capturing a specific Pokémon on its spawn
  *                      route), then any other active list quests. Remaining
  *                      quest types complete passively through battling.
+ *                      The bot also runs the random quest LIST lifecycle:
+ *                      claim completed quests (QP income), begin workable
+ *                      ones into free slots (actionable first, then by
+ *                      reward), refresh a dead list.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
  *                      gym challenges, and the bot grinds their unlock routes
@@ -85,7 +89,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.1';
+const GAMEPLAYBOT_VERSION = '0.6.2';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -218,6 +222,7 @@ const GameplayBot = {
     _loop: null,
     _lastErrorAt: 0,
     _lastErrorCtx: '',
+    _lastQuestRefresh: 0,      // questListPass paid-refresh rate limiter
 
     /* ====================================================== lifecycle ==== */
 
@@ -339,6 +344,12 @@ const GameplayBot = {
 
             if (this.settings.doShopping) this.maybeShop();
 
+            // Quest list lifecycle: claim completed quests (the QP income
+            // the dex supply passes spend), begin workable ones into free
+            // slots, refresh a dead list. Runs BEFORE the supply passes so
+            // freshly claimed quest points are spendable this same tick.
+            this.questListPass();
+
             // Pokédex supply passes: keep the hatchery stocked with eggs and
             // fire available evolution stones while the regional dex is
             // incomplete. Time-based machinery — runs every tick regardless
@@ -449,6 +460,20 @@ const GameplayBot = {
         if (!aqcEnabled) {
             localStorage.setItem('autoquestcompleter', 'true');
             needsRestart = true;
+        }
+        // AQC's internal auto-toggle follows the bot's doQuests master
+        // switch — synced ONCE per session (manual AQC button changes
+        // survive until the next restart, the same contract as the
+        // activity toggles). AQC reads it at init, so the change lands on
+        // the next restart; the bot's own questListPass manages the list
+        // in the meantime, with or without AQC.
+        if (!this.activityApplied['autoquestcompleter']) {
+            this.activityApplied['autoquestcompleter'] = true;
+            const want = this.settings.doQuests ? 'true' : 'false';
+            if (localStorage.getItem('autoQuestEnabled') !== want) {
+                localStorage.setItem('autoQuestEnabled', want);
+                needsRestart = true;
+            }
         }
 
         // Activity scripts (P2) — the bot's settings are the master
@@ -1155,6 +1180,118 @@ const GameplayBot = {
             if (goal) { goal.via = 'quest-list'; return goal; }
         }
         return null;
+    },
+
+    /* ========================================= quest list lifecycle =======
+     * The random quest list only pays out once its quests are BEGUN
+     * (progress is tracked from begin() — an untouched quest never
+     * advances) and CLAIMED (claim() pays the QP). The game caps
+     * concurrent quests at 1-4 slots (Auto Quest Completer lifts that to
+     * 10 when its own toggle is on). Until now nobody did this: the list
+     * sat untouched, quest points never flowed, and the dex hunt's egg
+     * purchases ran the wallet dry (the Ivysaur stall). The bot manages
+     * the lifecycle itself, every tick:
+     *
+     *   • claim every completed quest — QP + quest XP; the game refreshes
+     *     the list for free once all are claimed,
+     *   • begin the best remaining quests into free slots: quests the bot
+     *     can ACT on first (goalFromQuest maps to a real goal RIGHT NOW),
+     *     then by QP reward. Quest types whose activity switch is off —
+     *     or the game still has locked — are skipped: a slot that can
+     *     never progress is a wasted slot,
+     *   • refresh the list (money-gated, rate-limited) when nothing is in
+     *     progress and nothing left is workable.
+     * ==================================================================== */
+
+    questListPass() {
+        if (!this.settings.doQuests) return;
+        try {
+            const qs = App.game.quests;
+            const list = qs.questList() || [];
+
+            // 1. Claim everything completed — QP flows, slots free up.
+            for (let i = 0; i < list.length; i++) {
+                const q = list[i];
+                if (!q || typeof q.isCompleted !== 'function') continue;
+                try {
+                    if (q.isCompleted() && !q.claimed()) {
+                        const pts = q.pointsReward || 0;
+                        qs.claimQuest(i);
+                        this.logAction(`Claimed quest "${this.questLabel(q)}"${pts ? ` — +${pts} QP` : ''}`);
+                    }
+                } catch (e) { /* per-quest: keep claiming the rest */ }
+            }
+
+            // 2. Begin the best remaining quests into free slots. The list
+            //    may have been regenerated by the all-claimed free refresh
+            //    inside claimQuest, so re-read it each round.
+            while (qs.canStartNewQuest()) {
+                const fresh = qs.questList() || [];
+                const idx = this.bestQuestToBegin(fresh);
+                if (idx < 0) break;
+                const q = fresh[idx];
+                const wasStarted = q.inProgress();
+                try { qs.beginQuest(idx); } catch (e) { break; }
+                if (q.inProgress() === wasStarted) break;   // begin didn't take — stop
+                this.logAction(`Started quest "${this.questLabel(q)}"${q.pointsReward ? ` — ${q.pointsReward} QP on claim` : ''}`);
+            }
+
+            // 3. Refresh a dead list: nothing in progress AND nothing
+            //    workable left to begin. (The all-claimed case already
+            //    refreshed for free inside claimQuest.) Money-gated and
+            //    rate-limited so a permanently unworkable list can't drain
+            //    the wallet every tick.
+            try {
+                const current = qs.currentQuests() || [];
+                const fresh = qs.questList() || [];
+                if (current.length === 0 && this.bestQuestToBegin(fresh) < 0
+                    && (qs.isRefreshFree() || qs.canAffordRefresh())
+                    && Date.now() - (this._lastQuestRefresh || 0) > 5 * GameConstants.MINUTE) {
+                    this._lastQuestRefresh = Date.now();
+                    qs.refreshQuests();
+                    this.logAction('Refreshed the quest list — nothing workable left');
+                }
+            } catch (e) { /* ignore */ }
+        } catch (e) { this.logError(e, 'questListPass'); }
+    },
+
+    // Index of the best quest to BEGIN: actionable quests first (the bot
+    // can drive them to completion), then by QP reward (the game's own
+    // list sort), then by list order. Returns -1 when nothing is workable.
+    bestQuestToBegin(list) {
+        // Quest type -> the bot's activity switch that drives its progress.
+        // Types absent here advance through ordinary play (catching, money,
+        // shopping, trainer battles, ...) and are always workable.
+        const gates = {
+            HarvestBerriesQuest: 'doFarm',
+            GainFarmPointsQuest: 'doFarm',
+            MineLayersQuest: 'doMine',
+            MineItemsQuest: 'doMine',
+            HatchEggsQuest: 'doHatchery',
+            ClearBattleFrontierQuest: 'doFrontier',
+        };
+        let best = -1;
+        let bestScore = null;
+        for (let i = 0; i < list.length; i++) {
+            const q = list[i];
+            if (!q || typeof q.isCompleted !== 'function') continue;
+            try {
+                if (q.inProgress() || q.isCompleted()) continue;
+                const gate = gates[q.constructor.name];
+                if (gate && !this.settings[gate]) continue;
+                const canC = q.constructor.canComplete;
+                if (typeof canC === 'function' && !canC.call(q.constructor)) continue;
+                const actionable = this.goalFromQuest(q) !== null;
+                const score = (actionable ? 0 : 1e12) - (q.pointsReward || 0);
+                if (bestScore === null || score < bestScore) { bestScore = score; best = i; }
+            } catch (e) { /* per-quest */ }
+        }
+        return best;
+    },
+
+    questLabel(q) {
+        try { return q.customDescription || q.defaultDescription || q.constructor.name || '?'; }
+        catch (e) { return '?'; }
     },
 
     // Map a quest to a bot goal. Returns null for passive quests (catching,
