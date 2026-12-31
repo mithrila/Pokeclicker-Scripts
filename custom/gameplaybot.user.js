@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.4
+// @version       0.6.5
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -43,14 +43,19 @@
  *                      The bot also runs the random quest LIST lifecycle:
  *                      claim completed quests (QP income), begin workable
  *                      ones into free slots (actionable first, then by
- *                      reward), refresh a dead list.
+ *                      reward), and recycle a dead or CLOGGED list —
+ *                      slots full of undrivable, non-progressing quests
+ *                      are refreshed so the QP income keeps flowing.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
  *                      gym challenges, and the bot grinds their unlock routes
  *                      before that badge lands (Gary: 10 Route 22 kills
  *                      before any Boulder badge).
  *    3. Dungeons     : run dungeons when tokens are available (or a guide is
- *                      hired), on a cooldown so it doesn't spam them.
+ *                      hired), on a cooldown so it doesn't spam them. While
+ *                      the Pokédex pipeline is grounded at home (eggs/stones
+ *                      resolving), optional runs wait — the wallet saves for
+ *                      the chain dungeon and the routes keep earning.
  *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
  *                      EVs, Pokédex and quests) and assign balls to every
  *                      catch filter so no defeated Pokémon goes uncaptured.
@@ -100,7 +105,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.4';
+const GAMEPLAYBOT_VERSION = '0.6.5';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -733,7 +738,17 @@ const GameplayBot = {
         // stay in the wallet — dungeons SPEND, catches EARN. A dungeon in
         // another region waits behind the Pokédex gate.
         if (this.settings.doDungeons && !this.dungeonRunActive && now >= this.dungeonCooldownUntil) {
-            const d = this.findDungeon();
+            // While the dex pipeline is grounded (a miss still resolving on
+            // eggs/stones/level-ups at home), route grinding beats dungeon
+            // runs: a run SPENDS tokens and, being inside the den, pauses
+            // the route kills and catches that feed the quest list's QP
+            // income. The wallet saves for the chain dungeon instead —
+            // "dungeons SPEND, catches EARN". The optional pass resumes the
+            // moment the pipeline ungrounds. (The Raichu wedge: burning
+            // tokens on Viridian Forest runs while a 2.5k-QP stone sat
+            // unreachable behind a 70-QP wallet.)
+            const pipelineGrounded = this.dexBlocksCross() && this.dexSourcePending(this.dexStatus());
+            const d = pipelineGrounded ? null : this.findDungeon();
             if (d && !this.dexDefersGoal({ type: 'dungeon', dungeon: d })) {
                 try {
                     if (DungeonRunner.canStartDungeon(dungeonList[d])) {
@@ -1212,8 +1227,11 @@ const GameplayBot = {
      *     then by QP reward. Quest types whose activity switch is off —
      *     or the game still has locked — are skipped: a slot that can
      *     never progress is a wasted slot,
-     *   • refresh the list (money-gated, rate-limited) when nothing is in
-     *     progress and nothing left is workable.
+     *   • recycle a dead OR clogged list (money-gated, rate-limited):
+     *     nothing in progress and nothing workable left — or slots full
+     *     of quests the bot can't drive whose progress hasn't moved for
+     *     3 minutes (the long-tail fillers that froze the QP income
+     *     behind the Raichu stone).
      * ==================================================================== */
 
     questListPass() {
@@ -1249,20 +1267,55 @@ const GameplayBot = {
                 this.logAction(`Started quest "${this.questLabel(q)}"${q.pointsReward ? ` — ${q.pointsReward} QP on claim` : ''}`);
             }
 
-            // 3. Refresh a dead list: nothing in progress AND nothing
-            //    workable left to begin. (The all-claimed case already
-            //    refreshed for free inside claimQuest.) Money-gated and
-            //    rate-limited so a permanently unworkable list can't drain
-            //    the wallet every tick.
+            // 3. Stall tracking for the in-progress quests: a quest whose
+            //    progress() hasn't moved for STALL_WINDOW has stopped
+            //    earning — the long-tail list fillers (shinies, rare
+            //    captures, 500-kill routes) that clog the slots while the
+            //    QP income sits at zero. The Raichu wedge: ten stalled
+            //    slots, no free ones, a 70-QP wallet against a 2.5k stone.
+            const STALL_WINDOW = 3 * GameConstants.MINUTE;
+            const nowMs = Date.now();
+            const seen = this._questProgress || {};
+            const nextSeen = {};
+            let anyActionable = false;
+            let allStalled = true;
+            for (const q of (qs.currentQuests() || [])) {
+                if (!q) continue;
+                try { if (this.goalFromQuest(q)) anyActionable = true; } catch (e) { /* per-quest */ }
+                let p = null;
+                try { p = (typeof q.progress === 'function') ? q.progress() : null; } catch (e) { /* per-quest */ }
+                const key = this.questKey(q);
+                if (p === null || p === undefined || isNaN(p)) { allStalled = false; continue; }
+                const prev = seen[key];
+                const at = (prev && prev.p === p) ? prev.at : nowMs;   // first sighting (or a change) arms the window
+                nextSeen[key] = { p, at };
+                if (nowMs - at < STALL_WINDOW) allStalled = false;
+            }
+            this._questProgress = nextSeen;
+
+            // 4. Refresh a dead OR clogged list:
+            //    • dead: nothing in progress AND nothing workable left to
+            //      begin. (The all-claimed case already refreshed for free
+            //      inside claimQuest.)
+            //    • clogged: slots full of quests the bot can't drive
+            //      (no goalFromQuest) and none has progressed for
+            //      STALL_WINDOW. The game's own escape hatch is the
+            //      refresh — it quits the current quests and regenerates
+            //      the list, which is the only QP income path left.
+            //    Money-gated and rate-limited so a permanently unworkable
+            //    list can't drain the wallet every tick.
             try {
                 const current = qs.currentQuests() || [];
                 const fresh = qs.questList() || [];
-                if (current.length === 0 && this.bestQuestToBegin(fresh) < 0
+                const dead = current.length === 0 && this.bestQuestToBegin(fresh) < 0;
+                const clogged = !dead && current.length > 0 && !anyActionable && allStalled;
+                if ((dead || clogged)
                     && (qs.isRefreshFree() || qs.canAffordRefresh())
-                    && Date.now() - (this._lastQuestRefresh || 0) > 5 * GameConstants.MINUTE) {
-                    this._lastQuestRefresh = Date.now();
+                    && nowMs - (this._lastQuestRefresh || 0) > 5 * GameConstants.MINUTE) {
+                    this._lastQuestRefresh = nowMs;
                     qs.refreshQuests();
-                    this.logAction('Refreshed the quest list — nothing workable left');
+                    this.logAction(dead ? 'Refreshed the quest list — nothing workable left'
+                        : `Refreshed the quest list — recycled ${current.length} stalled quest${current.length === 1 ? '' : 's'} for QP income`);
                 }
             } catch (e) { /* ignore */ }
         } catch (e) { this.logError(e, 'questListPass'); }
@@ -1305,6 +1358,22 @@ const GameplayBot = {
     questLabel(q) {
         try { return q.customDescription || q.defaultDescription || q.constructor.name || '?'; }
         catch (e) { return '?'; }
+    },
+
+    // Stable per-quest identity for the stall snapshot: type + the quest's
+    // target (route/pokemon/gym/dungeon) + amount. Quest types are unique
+    // within a generated list, so collisions are near-impossible; a stale
+    // key after a refresh just re-arms the stall window for the new quest.
+    questKey(q) {
+        try {
+            let k = q.constructor.name;
+            if (q.route !== undefined && q.region !== undefined) k += `|${q.region}:${q.route}`;
+            if (q.pokemon && q.pokemon.name) k += `|${q.pokemon.name}`;
+            if (q.gymTown) k += `|${q.gymTown}`;
+            if (q.dungeon) k += `|${q.dungeon}`;
+            k += `|${q.amount || 0}`;
+            return k;
+        } catch (e) { return 'q'; }
     },
 
     // Map a quest to a bot goal. Returns null for passive quests (catching,
