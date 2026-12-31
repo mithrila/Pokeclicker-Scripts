@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.6
+// @version       0.6.7
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -44,7 +44,7 @@
  *                      claim completed quests (QP income), begin workable
  *                      ones into free slots (actionable first, then by
  *                      reward), recycle a dead or CLOGGED list, and yield
- *                      a den quest whose dungeon just failed — freeing its
+ *                      a den quest whose dungeon is resting — freeing its
  *                      slot for the short workable quests in the list.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
@@ -58,8 +58,11 @@
  *                      the chain dungeon and the routes keep earning. A run
  *                      whose pathfinding froze (timer + encounters + chests
  *                      unchanged for 60s) is exited early instead of paying
- *                      the 300s cap, and a den that just failed YIELDS its
- *                      quest to the short workable ones sitting in the list.
+ *                      the 300s cap. A den that is RESTING (just ran, or
+ *                      failed enough to be skipped) yields its quest to the
+ *                      short workable ones in the list — and the hunt's
+ *                      dungeon target is paced the same way, so a rare
+ *                      native can't spin the bot through immediate re-entries.
  *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
  *                      EVs, Pokédex and quests) and assign balls to every
  *                      catch filter so no defeated Pokémon goes uncaptured.
@@ -102,6 +105,11 @@
  *                      instead of grinding silently on a generic note.
  *                      While any of those sources is still resolving the
  *                      blimp stays grounded and the bot keeps playing at home.
+ *                      Grounded, a workable quest outranks the hunt's slower
+ *                      targets (rare dungeon natives, source-chain
+ *                      prevolutions, token farms) — the quest earns the QP
+ *                      the pipeline waits on. A direct route catch (every
+ *                      kill a capture) keeps its priority.
  *
  *  A ~1s decision tick evaluates a priority-ordered goal and executes it
  *  idempotently. A small status overlay + a Scripts settings tab are provided.
@@ -109,7 +117,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.6';
+const GAMEPLAYBOT_VERSION = '0.6.7';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -726,7 +734,24 @@ const GameplayBot = {
                 // no source at all (event/gift) — lets the bot travel.
                 const pending = dexBlocks && this.dexSourcePending(dex);
                 if (MapHelper.ableToTravel() && !hunt && !pending) return { type: 'travel' };
-                if (hunt) return hunt;
+                if (hunt) {
+                    // GROUNDED + WORKABLE QUEST -> the quest wins. The
+                    // grounded bot is waiting on QP for stones/eggs (the
+                    // pipeline bottleneck); a workable quest-list goal earns
+                    // that QP now while catching its route's natives on the
+                    // way. The hunt's slower targets — a rare dungeon native,
+                    // a source-chain prevolution, a token farm — wait for the
+                    // next quest-free tick. A DIRECT route catch (the native
+                    // spawns on a route; every kill is a capture) is the most
+                    // productive dex progress and keeps its priority.
+                    const directCatch = hunt.type === 'route' && hunt.via === 'pokedex'
+                        && !hunt.evoFor && !hunt.tokenFarm;
+                    if (pending && !directCatch) {
+                        const qg = this.questListGoal();
+                        if (qg && !this.dexDefersGoal(qg)) hunt = null;   // let the quest list drive
+                    }
+                    if (hunt) return hunt;
+                }
             } catch (e) { /* ignore */ }
         }
 
@@ -1224,20 +1249,21 @@ const GameplayBot = {
     },
 
     // A dungeon goal (a run, or the token-farm fallback for one) whose
-    // dungeon has a failed run AND is inside its rest window (the run
-    // cooldown or the 2-fails skip) yields: the den is retried once the
-    // rest expires — by then the quests worked in between have grown the
-    // party. Clears reset the fail counter, so a winning dungeon never
-    // yields; the yield never outlives the rest window.
+    // dungeon is RESTING — the global run cooldown is active (a run just
+    // started/ended) or the den failed enough to be skipped — yields: the
+    // bot works other goals (and the quests that pay them) until the rest
+    // expires, then retries with a party grown on the quests worked in
+    // between. Keying the yield off resting ALONE (not just failures)
+    // matters: a rare native's clear resets the fail counter, so a
+    // clearing-but-rare den would otherwise spin the bot forever. The
+    // yield never outlives the rest window.
     questGoalYields(g) {
         if (!g) return false;
         let dName = null;
         if (g.type === 'dungeon') dName = g.dungeon;
         else if (g.tokenFarm && g.chainDungeon) dName = g.chainDungeon;
         if (!dName) return false;
-        if (!(this.dungeonFails[dName] || 0)) return false;
-        const now = Date.now();
-        return now < (this.dungeonSkipUntil[dName] || 0) || now < (this.dungeonCooldownUntil || 0);
+        return this.dungeonResting(dName);
     },
 
     /* ========================================= quest list lifecycle =======
@@ -1313,7 +1339,9 @@ const GameplayBot = {
             //     sitting available while a frozen Viridian Forest run
             //     holds the slot.)
             try {
-                if (!qs.canStartNewQuest()) {
+                // Free a slot only BETWEEN runs — churning quests while a
+                // den run is in flight would quit the very quest being run.
+                if (!qs.canStartNewQuest() && !this.dungeonRunActive) {
                     const fresh = qs.questList() || [];
                     const candidate = this.bestQuestToBegin(fresh);
                     if (candidate >= 0) {
@@ -1812,6 +1840,7 @@ const GameplayBot = {
                 const key = poke && poke.id > 0 ? Math.floor(poke.id) : -1;
                 for (const dName of (key >= 0 && map[key]) || []) {
                     if (!this.dungeonInCurrentRegion(dName)) continue;
+                    if (this.dungeonResting(dName)) continue;   // just ran / skipped — other goals go first
                     const g = this.dungeonGoalFor(dName);
                     if (g) { g.via = 'pokedex'; g.huntName = name; return g; }
                 }
@@ -2171,6 +2200,7 @@ const GameplayBot = {
             const key = poke && poke.id > 0 ? Math.floor(poke.id) : -1;
             for (const dName of (key >= 0 && map[key]) || []) {
                 if (!this.dungeonInCurrentRegion(dName)) continue;
+                if (this.dungeonResting(dName)) continue;   // just ran / skipped — other goals go first
                 const g = this.dungeonGoalFor(dName);
                 if (g) return g;
             }
@@ -2219,6 +2249,17 @@ const GameplayBot = {
             }
         } catch (e) { /* ignore */ }
         return true;
+    },
+
+    // Is this den RESTING — the global run cooldown is active (a run just
+    // started or ended) or this dungeon failed enough to be skipped? Both
+    // the hunt's dungeon target and the quest yield respect it, so a rare
+    // native can't spin the bot through immediate re-entries: a clearing
+    // run resets the fail counter, so resting — not failures — is what
+    // paces the retry.
+    dungeonResting(dName) {
+        const now = Date.now();
+        return now < (this.dungeonCooldownUntil || 0) || now < (this.dungeonSkipUntil[dName] || 0);
     },
 
     // Shared dungeon targeting: start the dungeon when possible; otherwise
