@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.8
+// @version       0.6.9
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -55,10 +55,14 @@
  *                      reward), recycle a dead or CLOGGED list, and yield
  *                      a den quest whose dungeon is resting — freeing its
  *                      slot for the short workable quests in the list.
- *                      "Use Oak Item" quests get their item EQUIPPED —
- *                      the item's uses only count while it is active —
- *                      and equipped items are leveled when the EXP and
- *                      the wallet allow.
+ *                      Oak Items are equipped AS SOON AS they unlock —
+ *                      the active quests' items first (a "Use Oak Item"
+ *                      quest only counts an item's uses while it is
+ *                      active), then every other unlocked item fills the
+ *                      free slots: the bonuses are permanent and an item
+ *                      only gains EXP while equipped, so a stocked slot
+ *                      is a leveling slot. Equipped items are leveled
+ *                      when the EXP and the wallet allow.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
  *                      gym challenges, and the bot grinds their unlock routes
@@ -76,9 +80,12 @@
  *                      short workable ones in the list — and the hunt's
  *                      dungeon target is paced the same way, so a rare
  *                      native can't spin the bot through immediate re-entries.
- *    4. Shopping     : keep Poké Balls stocked (catching drives attack, tokens,
- *                      EVs, Pokédex and quests) and assign balls to every
- *                      catch filter so no defeated Pokémon goes uncaptured.
+ *    4. Shopping     : keep Poké Balls AND Great Balls stocked (catching
+ *                      drives attack, tokens, EVs, Pokédex and quests;
+ *                      Great Balls add +5% catch rate and a faster
+ *                      capture throw) and point every catch filter at the
+ *                      best ball in stock, so no defeated Pokémon goes
+ *                      uncaptured and no throw wastes a dry ball.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
  *                      same way EAC/AQC are orchestrated (the bot's setting
@@ -88,7 +95,9 @@
  *                      Mine, Enhanced Auto Hatchery, Auto Battle Frontier,
  *                      Auto Safari Zone, Perky Pokerus Pandemic. Each
  *                      script's own automation toggles
- *                      are force-synced once per session so the loops run;
+ *                      are force-synced once per session so the loops run
+ *                      (the farmer's replant mode is EXCLUSIVE with
+ *                      plant/harvest, so it is synced OFF);
  *                      manual button changes survive the session. Flags
  *                      and toggles are ALSO pre-synced at the bot's own
  *                      injection time, so scripts the desktop processes
@@ -130,7 +139,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.8';
+const GAMEPLAYBOT_VERSION = '0.6.9';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -140,18 +149,18 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     doQuests: true,        // prioritize gym/dungeon/token quests
     doDungeons: true,      // run dungeons for tokens/loot/EVs
     dungeonInterval: 180,  // seconds between optional dungeon runs
-    doShopping: true,      // auto-buy Poké Balls
+    doShopping: true,      // auto-buy balls (Poké + Great) and shop items
     doKeyItems: true,      // auto-buy key items with quest points
     doTempBattles: true,   // challenge trainer battles (rival Gary & co.)
     doCatchFilters: true,  // give every catch filter a ball (no wasted kills)
-    ballKeep: 1000,        // minimum Poké Balls to keep
+    ballKeep: 1000,        // minimum stock of EACH ball type
     ballBatch: 1000,       // how many to buy per restock
     pokedexFirst: true,    // hunt missing regional dex Pokémon before traveling
     doEggHunt: true,       // buy/stock eggs for missing dex natives that hatch from them
     doEvoHunt: true,       // trigger evolutions (and catch prevolutions) for missing dex natives
     // P2 — activity orchestration (master switches for the existing
     // activity scripts; see GAMEPLAYBOT_ACTIVITIES)
-    doFarm: true,          // Simple Auto Farmer: plant/harvest/replant
+    doFarm: true,          // Simple Auto Farmer: plant/harvest
     doMine: true,          // Enhanced Auto Mine: mine + auto-sell treasure
     doHatchery: true,      // Enhanced Auto Hatchery: eggs/breeding/PKRS mode
     doFrontier: true,      // Auto Battle Frontier
@@ -171,7 +180,7 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'doKeyItems',      label: 'Auto-buy key items (quest points)', type: 'bool' },
     { key: 'doTempBattles',   label: 'Challenge trainer battles',         type: 'bool' },
     { key: 'doCatchFilters',  label: 'Manage catch filters (balls)',      type: 'bool' },
-    { key: 'ballKeep',        label: 'Keep at least (Poké Balls)',        type: 'number', min: 0,    max: 1000000, step: 100 },
+    { key: 'ballKeep',        label: 'Keep at least (per ball type)',     type: 'number', min: 0,    max: 1000000, step: 100 },
     { key: 'ballBatch',       label: 'Restock batch size',                type: 'number', min: 1,    max: 100000,  step: 100 },
     { key: 'pokedexFirst',    label: 'Pokédex first (hunt missing before travel)', type: 'bool' },
     { key: 'doEggHunt',       label: 'Egg hunt (stock eggs for missing dex natives)', type: 'bool' },
@@ -196,7 +205,14 @@ const GAMEPLAYBOT_SETTING_DEFS = [
 // game's default berry).
 const GAMEPLAYBOT_ACTIVITIES = [
     { key: 'doFarm',         script: 'simpleautofarmer',     label: 'Farm',
-        toggles: [['autoPlantState', true], ['autoHarvestState', true], ['autoReplantState', true]],
+        // SAF's autoFarmTick runs REPLANT *instead of* plant/harvest — the
+        // modes are exclusive (the script's own buttons cascade each other
+        // off), so force-syncing all three ON left the farm replanting only.
+        // The bot wants the full loop (plant the selected berry, harvest
+        // everything ripe): replant is synced OFF; a user who prefers
+        // replant mode toggles it in-session (manual changes win until the
+        // next restart).
+        toggles: [['autoPlantState', true], ['autoHarvestState', true], ['autoReplantState', false]],
         defaults: [['autoPlantSelected', 0]] },
     { key: 'doMine',         script: 'enhancedautomine',     label: 'Mine',
         toggles: [['autoMineState', true], ['autoSellTreasure', true]] },
@@ -396,11 +412,11 @@ const GameplayBot = {
             // freshly claimed quest points are spendable this same tick.
             this.questListPass();
 
-            // Oak Item equipping: UseOakItemQuest progress counts the
-            // item's USES, and an item only gains uses while EQUIPPED —
-            // equip what the active quests ask for, and level what's
-            // equipped. Runs right after the quest lifecycle so a freshly
-            // begun oak quest equips its item this same tick.
+            // Oak Item equipping: an item only gains uses (and EXP) while
+            // EQUIPPED — equip every unlocked item as slots free up (the
+            // active quests' items first), and level what's equipped.
+            // Runs right after the quest lifecycle so a freshly begun oak
+            // quest equips its item this same tick.
             this.oakItemPass();
 
             // Pokédex supply passes: keep the hatchery stocked with eggs and
@@ -1469,12 +1485,14 @@ const GameplayBot = {
      * UseOakItemQuest — "Equip the Magic Ball and capture 300 wild
      * Pokémon" — counts the item's USES, and OakItem.use() only counts
      * while the item is ACTIVE. An unequipped quest can never progress:
-     * it sits in a slot until the clog detector recycles it. This pass
-     * scans the active quest lines and the in-progress list, equips each
-     * asked-for item when it is unlocked (the catch gate) and a slot is
-     * free, and levels the EQUIPPED items when their EXP is full and the
-     * wallet allows (shopping-gated). Lines outrank the random list; the
-     * first quest per item wins the slot.
+     * it sits in a slot until the clog detector recycles it. But equipping
+     * is not only for quests: every item's bonus is permanent and an item
+     * only gains EXP while equipped, so this pass equips EVERY unlocked
+     * item — the active quests' items first (lines outrank the random
+     * list), then the rest in enum order — filling each free slot (1 at
+     * 20 catches, 2 at 50, 3 at 100) as soon as it opens, and levels the
+     * EQUIPPED items when their EXP is full and the wallet allows
+     * (shopping-gated).
      * ==================================================================== */
 
     oakItemPass() {
@@ -1500,17 +1518,33 @@ const GameplayBot = {
                     }
                 }
             } catch (e) { /* ignore */ }
-            const seen = new Set();
-            for (const w of wanted) {
-                if (seen.has(w.item)) continue;
-                seen.add(w.item);
-                if (!oi.isUnlocked(w.item)) continue;                        // catch gate
-                if (!oi.isActive(w.item)) {
-                    if (oi.activeCount() >= oi.maxActiveCount()) continue;   // no free slot
-                    oi.activate(w.item);
-                    if (oi.isActive(w.item)) {
-                        this.logAction(`Equipped ${this.oakItemName(w.item)} — quest "${w.label}" needs it`);
-                    }
+            const labelFor = new Map();
+            for (const w of wanted) if (!labelFor.has(w.item)) labelFor.set(w.item, w.label);
+            // Desired equipment: the quests' items first, then EVERY other
+            // unlocked item in enum order — each one gets equipped as soon
+            // as a slot frees up instead of waiting for a quest to ask.
+            // The keep list is a deterministic slice of that order: the
+            // same state always yields the same equipment (nothing
+            // churns), quest items lead the list (so the single-slot
+            // stage's activate() deactivateAll can never evict one for a
+            // filler), and bestQuestToBegin's "workable?" gate stays in
+            // agreement with what actually ends up equipped.
+            const desired = [];
+            const want = (i) => { if (desired.indexOf(i) < 0 && oi.isUnlocked(i)) desired.push(i); };
+            for (const w of wanted) want(w.item);
+            for (let i = 0; i < oi.itemList.length; i++) want(i);
+            const keep = desired.slice(0, oi.maxActiveCount());
+            for (let i = 0; i < oi.itemList.length; i++) {
+                if (oi.isActive(i) && keep.indexOf(i) < 0) oi.deactivate(i);
+            }
+            for (const i of keep) {
+                if (oi.isActive(i)) continue;
+                oi.activate(i);
+                if (oi.isActive(i)) {
+                    const label = labelFor.get(i);
+                    this.logAction(label
+                        ? `Equipped ${this.oakItemName(i)} — quest "${label}" needs it`
+                        : `Equipped ${this.oakItemName(i)}`);
                 }
             }
             // Level what's equipped when the EXP is full and the wallet
@@ -1564,13 +1598,16 @@ const GameplayBot = {
                 if (typeof canC === 'function' && !canC.call(q.constructor)) continue;
                 // UseOakItemQuest: only workable when its item is — or can
                 // be — EQUIPPED. The quest counts the item's uses, and an
-                // item only gains uses while active; an item that is locked
-                // (the catch gate) or slot-less means a dead quest slot.
+                // item only gains uses while active; a locked item (the
+                // catch gate) or zero oak slots means a dead quest slot.
+                // A FULL slot is not: the keep-list puts quest items
+                // first, so beginning the quest equips its item (taking
+                // the slot from a filler if one is equipped).
                 if (q.constructor.name === 'UseOakItemQuest') {
                     try {
                         const oi = App.game.oakItems;
-                        if (oi && q.item !== undefined && !oi.isActive(q.item)
-                            && !(oi.isUnlocked(q.item) && oi.hasAvailableSlot())) continue;
+                        if (oi && q.item !== undefined
+                            && !(oi.isUnlocked(q.item) && oi.maxActiveCount() > 0)) continue;
                     } catch (e) { /* per-quest */ }
                 }
                 const g = this.goalFromQuest(q);
@@ -2762,6 +2799,15 @@ const GameplayBot = {
 
     maybeShop() {
         this.buyBall(GameConstants.Pokeball.Pokeball, ItemList.Pokeball, this.settings.ballKeep, this.settings.ballBatch);
+        // Great Balls: +5% catch rate AND a faster capture throw (1000ms
+        // vs the Poké Ball's 1250ms) — every capture quest, token farm and
+        // dex hunt runs faster with them in stock. Money-gated like the
+        // rest (buyBall halves the batch until affordable), and Poké Balls
+        // stay stocked underneath as the fallback the game drops to when
+        // these run dry. Ultra Balls (2000 money) and Master Balls (2500
+        // QP — the stone/egg economy's currency) stay reward-driven; a
+        // Master Ball in stock IS used (bestStockedBall) — free 100% catches.
+        this.buyBall(GameConstants.Pokeball.Greatball, ItemList.Greatball, this.settings.ballKeep, this.settings.ballBatch);
         if (this.settings.doKeyItems) this.buyKeyItems();
         this.buyQuestBalls();
         if (this.settings.doCatchFilters) this.manageCatchFilters();
@@ -2825,31 +2871,48 @@ const GameplayBot = {
 
     // The game skips the capture throw entirely when the matched catch
     // filter's ball is None (the default for already-caught Pokémon: no
-    // re-captures → no tokens, no capture-quest progress). Assign the
-    // cheapest stocked ball to every enabled filter that has none, so every
-    // defeated Pokémon gets a capture attempt.
+    // re-captures → no tokens, no capture-quest progress), and a filter
+    // left on a ball that ran dry only ever throws the fallback. Point
+    // every enabled filter at the BEST ball in stock instead — (re)
+    // assignment fires when the filter has no ball, its ball ran dry, or
+    // a better ball is now stocked, so the throw always uses the best
+    // ball on hand and nothing churns once settled.
     manageCatchFilters() {
         try {
             const pf = App.game.pokeballFilters;
             if (!pf || typeof pf.list !== 'function') return;
+            const best = this.bestStockedBall();
+            if (best === GameConstants.Pokeball.None) return;
+            const order = this.ballOrder();
             const list = pf.list() || [];
             for (const f of list) {
                 if (!f || typeof f.ball !== 'function') continue;
                 if (typeof f.enabled === 'function' && !f.enabled()) continue;
-                if (f.ball() !== GameConstants.Pokeball.None) continue;
-                const ball = this.cheapestStockedBall();
-                if (ball !== GameConstants.Pokeball.None) f.ball(ball);
+                const cur = f.ball();
+                if (cur === best) continue;
+                if (cur === GameConstants.Pokeball.None
+                    || this.getBallCount(cur) === 0
+                    || order.indexOf(best) < order.indexOf(cur)) {
+                    f.ball(best);
+                }
             }
         } catch (e) { this.logError(e, 'manageCatchFilters'); }
     },
 
-    cheapestStockedBall() {
-        const order = [
-            GameConstants.Pokeball.Pokeball,
-            GameConstants.Pokeball.Greatball,
-            GameConstants.Pokeball.Ultraball,
+    // The balls the bot stocks, best catch first. Master Balls come from
+    // rewards and quest points — spent stock is used for free while it
+    // lasts, then the game's own fallback drops to the next stocked ball.
+    ballOrder() {
+        return [
             GameConstants.Pokeball.Masterball,
+            GameConstants.Pokeball.Ultraball,
+            GameConstants.Pokeball.Greatball,
+            GameConstants.Pokeball.Pokeball,
         ];
+    },
+
+    bestStockedBall() {
+        const order = this.ballOrder();
         for (const b of order) {
             if (this.getBallCount(b) > 0) return b;
         }
@@ -2922,7 +2985,7 @@ const GameplayBot = {
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
-            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}${g.prepFor ? ` — preparing for ${g.prepFor}` : ''}`; break;
+            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}${g.prepFor ? ` — preparing for ${g.prepFor}` : ''}${g.tokenFarm && g.chainDungeon ? ` — earning tokens for ${g.chainDungeon}` : ''}`; break;
             default: base = g.type; break;
         }
         return g.questLine ? `${base} · ${g.questLine}` : base;
