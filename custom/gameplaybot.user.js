@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.8.3
+// @version       0.8.4
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -146,9 +146,11 @@
  *                      script reads its toggle at LOAD time, so a
  *                      bot-written toggle needs a restart to take effect
  *                      — the bot clicks the script's own button instead
- *                      (the fast cure) and reports why the mine is idle
- *                      (no kit / not injected / paused / discovering /
- *                      running with N layers). Flags
+ *                      (the fast cure), points the mine selector at
+ *                      Chaos Cavern (the always-instant-discovery type)
+ *                      once per session, and reports why the mine is
+ *                      idle (no kit / not injected / paused /
+ *                      discovering / running with N layers). Flags
  *                      and toggles are ALSO pre-synced at the bot's own
  *                      injection time, so scripts the desktop processes
  *                      after the bot start in the same launch; the overlay
@@ -195,7 +197,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.8.3';
+const GAMEPLAYBOT_VERSION = '0.8.4';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -351,6 +353,7 @@ const GameplayBot = {
     mineDiag: null,           // live mine pipeline diagnostic (status overlay)
     lastMineDiag: null,       // last LOGGED mine diagnostic (change-triggered)
     lastMineDiagAt: 0,
+    mineTypeApplied: false,   // autoSearchMineType synced to Chaos Cavern this session?
     depsRetryAt: 0,
     restartPending: false,
 
@@ -709,6 +712,31 @@ const GameplayBot = {
     // the layer count while running.
     minePass() {
         if (!this.settings.doMine) { this.setMineDiag(null); return; }
+        // Mine-type toggle: the selector in the mine modal (autoSearchMineType,
+        // saved with the game) decides what the next mine is — the auto-mine
+        // loop generates with it. The specific types (Treasure Trove, Ancient
+        // Excavation, ...) take the full discovery timer (15 min at Underground
+        // level 0); CHAOS CAVERN (Random) is the instant one: after any
+        // non-Random mine it discovers at 0, and after a COMPLETED Random mine
+        // its pro-rata timer is 0 too (a completed mine has no unmined reward
+        // tiles — items are found only when every tile is dug out). So a
+        // continuously running Chaos Cavern loop never waits for discovery.
+        // Point the selector at it ONCE per session — a manual card click
+        // afterwards still wins until the next session (the toggle contract).
+        // Chaos Cavern still yields fossils (everything but MegaStones/
+        // Specials), so the fossil pipeline loses nothing.
+        if (!this.mineTypeApplied) {
+            this.mineTypeApplied = true;
+            try {
+                const ug = App.game.underground;
+                const randomType = (typeof MineType !== 'undefined' && MineType.Random !== undefined)
+                    ? MineType.Random : 0;
+                if (ug.autoSearchMineType !== randomType) {
+                    ug.autoSearchMineType = randomType;
+                    this.logAction('Mine: switched the mine selector to Chaos Cavern — instant discovery for the auto-mine loop');
+                }
+            } catch (e) { this.logError(e, 'minePass'); }
+        }
         let diag;
         let hasKit = false;
         try { hasKit = App.game.keyItems.hasKeyItem(KeyItemType.Explorer_kit); } catch (e) { /* ignore */ }
@@ -741,12 +769,18 @@ const GameplayBot = {
                     let layers = -1;
                     try { layers = App.game.statistics.undergroundLayersMined(); } catch (e) { /* ignore */ }
                     let disc = 0;
-                    try { const m = App.game.underground.mine; disc = m ? m.timeUntilDiscovery : 0; } catch (e) { /* ignore */ }
+                    let typeName = '';
+                    try {
+                        const ug = App.game.underground;
+                        const m = ug.mine;
+                        disc = m ? m.timeUntilDiscovery : 0;
+                        typeName = (UndergroundController.getMineConfig(ug.autoSearchMineType).displayName) || '';
+                    } catch (e) { /* ignore */ }
                     // timeUntilDiscovery ticks in SECONDS (Game.update
                     // passes TICK_TIME / SECOND).
                     diag = disc > 0
-                        ? `discovering a layer — ${Math.max(1, Math.ceil(disc / 60))}m left`
-                        : `running — ${layers < 0 ? '?' : layers} layer${layers === 1 ? '' : 's'} mined`;
+                        ? `discovering a layer${typeName ? ` (${typeName})` : ''} — ${Math.max(1, Math.ceil(disc / 60))}m left`
+                        : `running — ${layers < 0 ? '?' : layers} layer${layers === 1 ? '' : 's'} mined${typeName ? ` (${typeName})` : ''}`;
                 }
             }
         }
