@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.8.2
+// @version       0.8.3
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -141,7 +141,14 @@
  *                      are force-synced once per session so the loops run
  *                      (the farmer's replant mode is EXCLUSIVE with
  *                      plant/harvest, so it is synced OFF);
- *                      manual button changes survive the session. Flags
+ *                      manual button changes survive the session. The
+ *                      mine additionally gets a self-heal pass: the mine
+ *                      script reads its toggle at LOAD time, so a
+ *                      bot-written toggle needs a restart to take effect
+ *                      — the bot clicks the script's own button instead
+ *                      (the fast cure) and reports why the mine is idle
+ *                      (no kit / not injected / paused / discovering /
+ *                      running with N layers). Flags
  *                      and toggles are ALSO pre-synced at the bot's own
  *                      injection time, so scripts the desktop processes
  *                      after the bot start in the same launch; the overlay
@@ -188,7 +195,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.8.2';
+const GAMEPLAYBOT_VERSION = '0.8.3';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -341,6 +348,9 @@ const GameplayBot = {
 
     deps: {},                 // dependency status for the UI
     activityApplied: {},      // activity script -> toggles force-synced this session
+    mineDiag: null,           // live mine pipeline diagnostic (status overlay)
+    lastMineDiag: null,       // last LOGGED mine diagnostic (change-triggered)
+    lastMineDiagAt: 0,
     depsRetryAt: 0,
     restartPending: false,
 
@@ -481,6 +491,11 @@ const GameplayBot = {
             // Runs right after the quest lifecycle so a freshly begun oak
             // quest equips its item this same tick.
             this.oakItemPass();
+
+            // Mine pipeline: self-heal the Enhanced Auto Mine loop (its
+            // toggle is read at script LOAD time — a bot-written toggle
+            // lands after that) and report why the mine is idle.
+            this.minePass();
 
             // Pokédex supply passes: keep the hatchery stocked with eggs and
             // fire available evolution stones while the regional dex is
@@ -678,6 +693,78 @@ const GameplayBot = {
         const windowObject = !App.isUsingClient && typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
         const inits = windowObject.epheniaScriptInitializers;
         return !!(inits && inits[script] !== undefined);
+    },
+
+    // Mine pipeline: self-heal + diagnostics. Enhanced Auto Mine reads
+    // autoMineState when the script LOADS, and its 1s mining interval
+    // starts only if the state is true then — or when its button is
+    // clicked. The bot's toggle sync writes 'true' on a later tick, so
+    // in the session that writes it the running loop is stale until a
+    // restart; the restart notice is the slow cure, this pass the fast
+    // one: click the script's own button when it disagrees with the
+    // bot's setting. A manual OFF still wins — the script writes its
+    // own toggles to storage on every click, so storage 'false' means
+    // the user chose it. Otherwise say WHY the mine is idle: no kit,
+    // script not injected, no button, paused, discovering a layer, or
+    // the layer count while running.
+    minePass() {
+        if (!this.settings.doMine) { this.setMineDiag(null); return; }
+        let diag;
+        let hasKit = false;
+        try { hasKit = App.game.keyItems.hasKeyItem(KeyItemType.Explorer_kit); } catch (e) { /* ignore */ }
+        if (!hasKit) {
+            diag = 'idle — waiting for the Explorer Kit';
+        } else if (!this.activityLoaded('enhancedautomine')) {
+            diag = 'idle — script not injected (restart)';
+        } else {
+            const mineBtn = document.getElementById('auto-mine-start');
+            const sellBtn = document.getElementById('auto-sell-treasure');
+            if (!mineBtn) {
+                diag = 'idle — no Auto Mine button in the mine modal';
+            } else {
+                const isOn = (el) => (el.textContent || '').indexOf('[ON]') >= 0;
+                if (!isOn(mineBtn) && localStorage.getItem('autoMineState') === 'true') {
+                    // Stale loop: the bot's sync wrote 'true' after the
+                    // script loaded. The button handler flips the state
+                    // and starts the interval — no restart needed.
+                    try {
+                        mineBtn.click();
+                        this.logAction('Started Auto Mine — clicked the script button to sync it with the bot setting');
+                    } catch (e) { this.logError(e, 'minePass'); }
+                }
+                if (sellBtn && localStorage.getItem('autoSellTreasure') === 'true' && !isOn(sellBtn)) {
+                    try { sellBtn.click(); } catch (e) { /* ignore */ }
+                }
+                if (!isOn(mineBtn)) {
+                    diag = 'paused — script OFF (manual off wins until restart)';
+                } else {
+                    let layers = -1;
+                    try { layers = App.game.statistics.undergroundLayersMined(); } catch (e) { /* ignore */ }
+                    let disc = 0;
+                    try { const m = App.game.underground.mine; disc = m ? m.timeUntilDiscovery : 0; } catch (e) { /* ignore */ }
+                    // timeUntilDiscovery ticks in SECONDS (Game.update
+                    // passes TICK_TIME / SECOND).
+                    diag = disc > 0
+                        ? `discovering a layer — ${Math.max(1, Math.ceil(disc / 60))}m left`
+                        : `running — ${layers < 0 ? '?' : layers} layer${layers === 1 ? '' : 's'} mined`;
+                }
+            }
+        }
+        this.setMineDiag(diag);
+    },
+
+    // Overlay state + a Log Book entry when the mine state CHANGES
+    // (throttled like the dex hold note — a persistent constraint
+    // should not spam the stream).
+    setMineDiag(diag) {
+        this.mineDiag = diag;
+        if (diag === this.lastMineDiag) return;
+        this.lastMineDiag = diag;
+        const now = Date.now();
+        if (!this.lastMineDiagAt || now - this.lastMineDiagAt >= 5 * GameConstants.MINUTE) {
+            this.lastMineDiagAt = now;
+            this.logAction(`Mine: ${diag}`);
+        }
     },
 
     /* ================================================ goal engine ======== */
@@ -3456,7 +3543,11 @@ const GameplayBot = {
             set('gb-acts', GAMEPLAYBOT_ACTIVITIES
                 .map((a) => {
                     if (localStorage.getItem(a.script) !== 'true') return `${a.label} ·`;
-                    return `${a.label} ${this.activityLoaded(a.script) ? '✓' : (App.isUsingClient ? '↻' : '·')}`;
+                    let s = `${a.label} ${this.activityLoaded(a.script) ? '✓' : (App.isUsingClient ? '↻' : '·')}`;
+                    // The mine carries its live diagnostic — "Mine ✓"
+                    // alone can't tell an idle mine from a mining one.
+                    if (a.script === 'enhancedautomine' && this.mineDiag) s += ` (${this.mineDiag})`;
+                    return s;
                 })
                 .join(' · '));
         } catch (e) { /* ignore */ }
