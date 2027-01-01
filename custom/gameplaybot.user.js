@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.8.0
+// @version       0.8.1
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -123,6 +123,10 @@
  *                      Reward Ultra/Master balls are never spent on routine
  *                      captures — so no defeated Pokémon goes uncaptured
  *                      and the wallet isn't drained on premium balls.
+ *                      Key items are bought as soon as affordable, the
+ *                      EXPLORER KIT first — it unlocks the Underground /
+ *                      auto-miner, and its 5000 QP would otherwise lose to
+ *                      the stone pipeline.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
  *                      same way EAC/AQC are orchestrated (the bot's setting
@@ -149,7 +153,13 @@
  *                      the CURRENT region (a cross-region den like Galar's
  *                      Max Lair can't be reached while the dex gate keeps
  *                      the player home, and its 33.9M-token cost turned the
- *                      hunt into an endless token farm); the HATCHERY passes
+ *                      hunt into an endless token farm); a den the prep walk
+ *                      cannot unlock yet (its town gated by a quest-line
+ *                      step) likewise yields to a closer source instead of
+ *                      farming tokens for a den it cannot enter — Nidoking's
+ *                      den chain (Pinkan Mountain → ... → Pattern Bush)
+ *                      dead-ends at Celio's Errand while its Route 3
+ *                      prevolution waits); the HATCHERY passes
  *                      fill the rest — egg
  *                      items for natives that only hatch (Mystery eggs
  *                      excluded — not worth the QP), evolution stones (and
@@ -176,7 +186,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.8.0';
+const GAMEPLAYBOT_VERSION = '0.8.1';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -2730,6 +2740,18 @@ const GameplayBot = {
         } catch (e) { /* ignore */ }
         const townGoal = this.prepGoalFromTownName(dName, depth || 0, visited || new Set());
         if (townGoal) return townGoal;
+        // The walk found no ACTIONABLE gate — but "town ready, tokens short"
+        // and "town locked behind a gate the walker does not action" (a
+        // quest-line step, an event) both land here. Only the first earns a
+        // token farm: farming a den the player cannot ENTER yet is premature.
+        // The Nidoking case: its den (Pinkan Mountain) chains through
+        // Route 42/41 + Altering Cave down to Pattern Bush, whose own gate
+        // is a Celio's Errand step, while its evolution source (Nidoran(M),
+        // Route 3) sat one pass later. Return null so the caller falls
+        // through to a closer source instead of grinding for a locked den.
+        let runnable = true;
+        try { runnable = dungeonList[dName].isUnlocked(); } catch (e) { /* keep the farm */ }
+        if (!runnable) return null;
         // Town ready — the missing piece is tokens (or a failed-run skip):
         // grind the best route; every capture pays tokens.
         let cost = 0;
@@ -3156,11 +3178,23 @@ const GameplayBot = {
 
     // Key items (Dungeon Ticket, Explorer Kit, Event Calendar, ...) cost quest
     // points and gate much of the progression — buy them as soon as affordable.
+    // The EXPLORER KIT goes first: it unlocks the Underground (the mine and
+    // the auto-miner), its 5000 QP is the priciest of the three, and QP is a
+    // shared purse with the evolution-stone pipeline — claiming it first every
+    // tick (shopping runs before the stone pass) keeps it from being starved
+    // by 2.5k-QP stone purchases.
     buyKeyItems() {
         let items;
         try {
             items = Object.values(ItemList).filter((i) => i && i.constructor.name === 'BuyKeyItem');
         } catch (e) { return; }
+        try {
+            const kit = items.find((i) => i.item === KeyItemType.Explorer_kit);
+            if (kit) {
+                items.splice(items.indexOf(kit), 1);
+                items.unshift(kit);
+            }
+        } catch (e) { /* keep ItemList order */ }
         for (const item of items) {
             try {
                 if (item.isSoldOut()) continue;
