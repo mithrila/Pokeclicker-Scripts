@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.7.1
+// @version       0.7.2
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -82,10 +82,14 @@
  *                      the chain dungeon and the routes keep earning. A run
  *                      whose pathfinding froze (timer + encounters + chests
  *                      unchanged for 60s) is exited early instead of paying
- *                      the 300s cap — and the forced exit turns EAC's
- *                      auto-dungeon OFF, because EAC re-enters the den the
- *                      moment the player stands in the dungeon town, which
- *                      wedged the bot in an endless exit → re-enter loop.
+ *                      the 300s cap. The forced exit ends the run INLINE —
+ *                      cooldown, fail count (two straight → 10-min skip),
+ *                      retry pacing — and suppresses EAC's re-arm during
+ *                      the transition: the tick reads the game state once,
+ *                      so re-arming there had EAC re-enter the den before
+ *                      the state could leave, the run-end branch never
+ *                      fired, and the fail counter never grew (the endless
+ *                      Viridian Forest exit → re-enter loop).
  *                      The cooldown paces the OPTIONAL pass
  *                      and the dex hunt (which skips resting dens itself, so
  *                      a rare native can't spin the bot through immediate
@@ -158,7 +162,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.7.1';
+const GAMEPLAYBOT_VERSION = '0.7.2';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -275,6 +279,7 @@ const GameplayBot = {
     dungeonSkipUntil: {},       // a dungeon that keeps failing is skipped for a while
     dungeonRunSig: null,        // frozen-run watchdog: last run signature (timer+encounters+chests)
     dungeonRunMovedAt: 0,       // frozen-run watchdog: when the signature last changed
+    dungeonForceExitAt: 0,      // when a run was force-exited (frozen/cap) — suppresses the EAC re-arm during the transition
     lastFingerprint: null,      // progress watchdog: last observable state snapshot
     lastProgressAt: 0,          // when the fingerprint last changed
     noProgressFor: 0,           // seconds since the last change (overlay)
@@ -932,7 +937,17 @@ const GameplayBot = {
                 }
                 if (gs === GameConstants.GameState.dungeon) {
                     this.setAutoClick(true);
-                    if (!this.c.guidesHired) this.setAutoDungeon(true);  // let EAC explore
+                    // Do NOT re-arm EAC's auto-dungeon during the forced-
+                    // exit transition: the tick reads the game state once
+                    // at the top, so right after a force-exit this branch
+                    // still sees gs === dungeon — re-arming there would
+                    // have EAC re-enter the den before the state leaves,
+                    // and the run-end branch (fail counter → skip pacing)
+                    // would never fire (the endless exit → re-enter loop).
+                    // The marker's window outlives the transition; the
+                    // retry pacing (dungeonRetryUntil) holds the re-entry.
+                    if (Date.now() - (this.dungeonForceExitAt || 0) >= 15 * GameConstants.SECOND
+                        && !this.c.guidesHired) this.setAutoDungeon(true);  // let EAC explore
                     break;
                 }
                 this.setAutoGym(false);
@@ -2718,17 +2733,35 @@ const GameplayBot = {
                     DungeonRunner.returnToTown();
                     DungeonGuides.endDungeon();
                 } catch (e) { this.logError(e, 'dungeonStall'); }
-                // Turn EAC's auto-dungeon OFF NOW: its loop re-enters the
-                // den the moment the player stands in the dungeon town
-                // (autoDungeon → canStartAutoDungeon → initializeDungeon),
-                // so leaving it on after a forced exit wedges the bot in an
-                // endless exit → re-enter loop — the Viridian Forest 59s
-                // stall only freed when the auto dungeon was stopped by
-                // hand. The run-end branch turns it off too, but the state
-                // can only leave the dungeon if EAC stops re-entering.
+                // End-of-run bookkeeping HERE, not only in the run-end
+                // branch: the tick reads the game state ONCE at the top,
+                // so executeGoal still sees gs === dungeon this tick and
+                // re-arms EAC (the dungeon-case branch) before the state
+                // can leave — the run-end branch never fired, the fail
+                // counter never grew, and the skip never kicked in (the
+                // endless Viridian Forest exit → re-enter loop). Charge
+                // the cooldown, count the fail (2 straight → 10-min skip),
+                // pace the retry, and clear the tracking state NOW. The
+                // force-exit marker below stops executeGoal re-arming EAC
+                // during the transition, so the state can actually leave.
+                const fxName = this.activeDungeonName;
+                const fxChain = this.dungeonRunChain;
+                this.dungeonRunActive = false;
+                this.activeDungeonName = null;
+                this.dungeonCooldownUntil = now + (this.settings.dungeonInterval || 180) * GameConstants.SECOND;
+                this.dungeonRetryUntil = now + 30 * GameConstants.SECOND;
+                this.noteDungeonFail(fxName);
                 this.setAutoDungeon(false);
+                this.dungeonForceExitAt = now;
                 this.dungeonRunSig = null;              // re-arm the frozen window
                 this.dungeonRunMovedAt = now;
+                if (fxChain) {
+                    this.chainRetryUntil = now + 30 * GameConstants.SECOND;
+                    this.logAction(`${fxName} run stalled — retrying in ~30s`);
+                } else {
+                    this.logAction(`${fxName} run failed — retrying after cooldown`);
+                }
+                this.notify('warning', 'Dungeon failed', `Could not complete <b>${fxName}</b> — grinding before the next attempt.`);
             }
             return;   // still running
         }
