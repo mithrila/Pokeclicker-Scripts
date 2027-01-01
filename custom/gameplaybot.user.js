@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.8.1
+// @version       0.8.2
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -125,8 +125,10 @@
  *                      and the wallet isn't drained on premium balls.
  *                      Key items are bought as soon as affordable, the
  *                      EXPLORER KIT first — it unlocks the Underground /
- *                      auto-miner, and its 5000 QP would otherwise lose to
- *                      the stone pipeline.
+ *                      auto-miner — and while the kit is unbought every
+ *                      other quest-point purchase (egg refills, evolution
+ *                      stones) HOLDS its QP, so the 5000 can actually be
+ *                      reached instead of sipped away 1000 at a time.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
  *                      same way EAC/AQC are orchestrated (the bot's setting
@@ -186,7 +188,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.8.1';
+const GAMEPLAYBOT_VERSION = '0.8.2';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -2337,6 +2339,8 @@ const GameplayBot = {
      * dex gate bites (independent of travel readiness); dexSourcePending()
      * keeps the blimp grounded while those sources are still resolving; and
      * dexSourceHuntGoal() redirects grinding to catch a missing source.
+     * While the Explorer Kit is unbought the BUY side of these passes
+     * holds its quest points (kitPending) — the Underground comes first.
      * ==================================================================== */
 
     dexSupplyPass() {
@@ -2389,6 +2393,14 @@ const GameplayBot = {
             if (owned >= GAMEPLAYBOT_EGG_BUFFER) continue;
             try {
                 const want = GAMEPLAYBOT_EGG_BUFFER - owned;
+                // The kit reservation: an egg refill is affordable at 1000
+                // QP while the kit needs 5000 — buying eggs every time the
+                // wallet passes them starved the kit (and the Underground)
+                // indefinitely. Hold instead; buyKeyItems lifts the hold
+                // the same tick the wallet reaches 5000.
+                if (this.kitPending()) {
+                    return `${want} × ${item.displayName || eggName} on hold — the Explorer Kit (5000 quest points) comes first`;
+                }
                 const cost = new Amount(item.totalPrice(want), item.currency);
                 if (!App.game.wallet.hasAmount(cost)) {
                     return `${want} × ${item.displayName || eggName} for ${this.fmt(cost.amount)} ${this.currencyLabel(item.currency)} — wallet holds ${this.fmt(this.walletFor(item.currency))}`;
@@ -2480,6 +2492,11 @@ const GameplayBot = {
             try {
                 if (typeof item.isAvailable === 'function' && !item.isAvailable()) {
                     return `${name} needs a ${stoneLabel} — no shop stocks it here yet`;
+                }
+                // Kit reservation (see dexEggPass): a 2.5k-QP stone must
+                // not outbid the 5k-QP kit for the shared quest-point purse.
+                if (this.kitPending()) {
+                    return `${name} needs a ${stoneLabel} — quest points are held for the Explorer Kit first`;
                 }
                 if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(1), item.currency))) {
                     return `${name} needs a ${stoneLabel} — ${this.fmt(item.totalPrice(1))} ${this.currencyLabel(item.currency)}, wallet holds ${this.fmt(this.walletFor(item.currency))}`;
@@ -3176,13 +3193,26 @@ const GameplayBot = {
         }
     },
 
+    // True while the Explorer Kit is the quest-point pipeline's first
+    // claim: the bot is set to auto-buy key items and the kit is unowned.
+    // The egg and stone passes consult this and HOLD their QP spending —
+    // a 1000-QP egg refill every time the wallet passes it would
+    // otherwise starve the 5000-QP kit (and the Underground / auto-miner
+    // it unlocks) forever. buyKeyItems runs earlier in the same tick, so
+    // the moment the wallet reaches 5000 the kit is bought and the hold
+    // lifts by itself.
+    kitPending() {
+        if (!this.settings.doKeyItems) return false;
+        try { return !App.game.keyItems.hasKeyItem(KeyItemType.Explorer_kit); } catch (e) { return false; }
+    },
+
     // Key items (Dungeon Ticket, Explorer Kit, Event Calendar, ...) cost quest
     // points and gate much of the progression — buy them as soon as affordable.
     // The EXPLORER KIT goes first: it unlocks the Underground (the mine and
     // the auto-miner), its 5000 QP is the priciest of the three, and QP is a
-    // shared purse with the evolution-stone pipeline — claiming it first every
-    // tick (shopping runs before the stone pass) keeps it from being starved
-    // by 2.5k-QP stone purchases.
+    // shared purse with the egg/stone pipeline — claiming it first every
+    // tick (shopping runs before the supply passes) plus the kitPending
+    // hold on eggs/stones keeps it from being starved.
     buyKeyItems() {
         let items;
         try {
