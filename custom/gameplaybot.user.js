@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.7
+// @version       0.6.8
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -38,14 +38,27 @@
  *    2. Quests       : follow the active quest line's current quest (route
  *                      grinding, gym challenges, dungeon runs, talking to
  *                      NPCs, capturing a specific Pokémon on its spawn
- *                      route), then any other active list quests. Remaining
- *                      quest types complete passively through battling.
+ *                      route, and rival trainer battles — the party grows
+ *                      for them on the best route while they aren't
+ *                      winnable yet, so the line never falls silent onto
+ *                      the default grind), then any other active list
+ *                      quests. Remaining quest types complete passively
+ *                      through battling. A quest-line goal that is ONLY a
+ *                      party-growth grind yields to the quest list while
+ *                      the Pokédex pipeline is grounded — the quests earn
+ *                      the QP and their kills grow the party just the
+ *                      same. When the line's step maps to no goal, the
+ *                      overlay says WHY (line: <name> step N — ...).
  *                      The bot also runs the random quest LIST lifecycle:
  *                      claim completed quests (QP income), begin workable
  *                      ones into free slots (actionable first, then by
  *                      reward), recycle a dead or CLOGGED list, and yield
  *                      a den quest whose dungeon is resting — freeing its
  *                      slot for the short workable quests in the list.
+ *                      "Use Oak Item" quests get their item EQUIPPED —
+ *                      the item's uses only count while it is active —
+ *                      and equipped items are leveled when the EXP and
+ *                      the wallet allow.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
  *                      gym challenges, and the bot grinds their unlock routes
@@ -117,7 +130,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.7';
+const GAMEPLAYBOT_VERSION = '0.6.8';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -240,6 +253,7 @@ const GameplayBot = {
     logbookMarkerAt: 0,       // when the "bot is here" Log Book entry was written
     logbookDiag: '',          // last Log Book bridge failure (shown on overlay)
     prepDiag: '',              // why gym prep returned null (status line)
+    questLineDiag: '',         // why the active quest line isn't driving (status line)
     dexCache: null,            // cached Pokédex progress (refreshed every 30s)
     dexCacheAt: 0,
     purposeCache: null,        // optional-dungeon purpose checks (60s TTL)
@@ -381,6 +395,13 @@ const GameplayBot = {
             // slots, refresh a dead list. Runs BEFORE the supply passes so
             // freshly claimed quest points are spendable this same tick.
             this.questListPass();
+
+            // Oak Item equipping: UseOakItemQuest progress counts the
+            // item's USES, and an item only gains uses while EQUIPPED —
+            // equip what the active quests ask for, and level what's
+            // equipped. Runs right after the quest lifecycle so a freshly
+            // begun oak quest equips its item this same tick.
+            this.oakItemPass();
 
             // Pokédex supply passes: keep the hatchery stocked with eggs and
             // fire available evolution stones while the regional dex is
@@ -679,7 +700,22 @@ const GameplayBot = {
         //    behind the Pokédex gate.
         if (this.settings.doQuests) {
             const qlg = this.questLineGoal();
-            if (qlg && !this.dexDefersGoal(qlg)) return qlg;
+            if (qlg && !this.dexDefersGoal(qlg)) {
+                // GROUNDED + WORKABLE QUEST: a quest-line goal that is ONLY
+                // a party-growth grind (prep for a trainer battle the party
+                // can't win yet) yields to the quest list — the quests earn
+                // QP (the grounded pipeline's bottleneck) and their route
+                // kills grow the party toward the same battle just as well.
+                // (The Blue 5 wedge: the line's real step was an unbeatable
+                // rival while the overlay said "chain null" and the bot
+                // silently ground the default route.) The prep grind
+                // resumes the moment the quests run dry.
+                if (qlg.prepFor && this.dexBlocksCross() && this.dexSourcePending(this.dexStatus())) {
+                    const qg = this.questListGoal();
+                    if (qg && !this.dexDefersGoal(qg)) qlg = null;
+                }
+                if (qlg) return qlg;
+            }
         }
 
         // 0.75 Gym prep: the next badge gym may be locked behind route
@@ -1218,6 +1254,7 @@ const GameplayBot = {
     questLineGoal() {
         let lines = [];
         try { lines = (App.game.quests.questLines && App.game.quests.questLines()) || []; } catch (e) { return null; }
+        let stalled = null;   // why the first active line isn't driving (diag)
         for (const ql of lines) {
             if (!this.isActiveQuestLine(ql)) continue;
             let q = null;
@@ -1229,9 +1266,25 @@ const GameplayBot = {
                 goal.questLine = ql.name;
                 goal.via = 'quest-line';
                 try { goal.questText = q.customDescription || q.defaultDescription || q.constructor.name || ''; } catch (e) { /* ignore */ }
+                this.questLineDiag = '';
                 return goal;
             }
+            if (!stalled) {
+                // The line is active but its current step drives nothing —
+                // record why (unknown quest type, or a den resting) so the
+                // overlay explains the silence instead of showing a bare
+                // grind with "chain null" next to it.
+                let label = '?';
+                try { label = (ql.displayName ? ql.displayName() : ql.name) || '?'; } catch (e) { /* ignore */ }
+                let step = '?';
+                try { step = `${(ql.curQuest() || 0) + 1}/${ql.totalQuests}`; } catch (e) { /* ignore */ }
+                let text = '';
+                try { text = (q && (q.customDescription || q.defaultDescription)) || (q ? q.constructor.name : '') || ''; } catch (e) { /* ignore */ }
+                if (text.length > 60) text = `${text.slice(0, 60)}…`;
+                stalled = `${label} step ${step}: ${text} — ${goal ? 'den resting' : 'no actionable goal'}`;
+            }
         }
+        this.questLineDiag = stalled || '';
         return null;
     },
 
@@ -1412,6 +1465,77 @@ const GameplayBot = {
         } catch (e) { this.logError(e, 'questListPass'); }
     },
 
+    /* ============================================ Oak Item equipping ====
+     * UseOakItemQuest — "Equip the Magic Ball and capture 300 wild
+     * Pokémon" — counts the item's USES, and OakItem.use() only counts
+     * while the item is ACTIVE. An unequipped quest can never progress:
+     * it sits in a slot until the clog detector recycles it. This pass
+     * scans the active quest lines and the in-progress list, equips each
+     * asked-for item when it is unlocked (the catch gate) and a slot is
+     * free, and levels the EQUIPPED items when their EXP is full and the
+     * wallet allows (shopping-gated). Lines outrank the random list; the
+     * first quest per item wins the slot.
+     * ==================================================================== */
+
+    oakItemPass() {
+        try {
+            const oi = App.game.oakItems;
+            if (!oi || !oi.itemList) return;
+            const wanted = [];
+            try {
+                const lines = (App.game.quests.questLines && App.game.quests.questLines()) || [];
+                for (const ql of lines) {
+                    if (!this.isActiveQuestLine(ql)) continue;
+                    let q = null;
+                    try { q = ql.curQuestObject(); } catch (e) { /* ignore */ }
+                    if (q && q.constructor && q.constructor.name === 'UseOakItemQuest' && q.item !== undefined) {
+                        wanted.push({ item: q.item, label: this.questLabel(q) });
+                    }
+                }
+            } catch (e) { /* ignore */ }
+            try {
+                for (const q of (App.game.quests.currentQuests && App.game.quests.currentQuests()) || []) {
+                    if (q && q.constructor && q.constructor.name === 'UseOakItemQuest' && q.item !== undefined) {
+                        wanted.push({ item: q.item, label: this.questLabel(q) });
+                    }
+                }
+            } catch (e) { /* ignore */ }
+            const seen = new Set();
+            for (const w of wanted) {
+                if (seen.has(w.item)) continue;
+                seen.add(w.item);
+                if (!oi.isUnlocked(w.item)) continue;                        // catch gate
+                if (!oi.isActive(w.item)) {
+                    if (oi.activeCount() >= oi.maxActiveCount()) continue;   // no free slot
+                    oi.activate(w.item);
+                    if (oi.isActive(w.item)) {
+                        this.logAction(`Equipped ${this.oakItemName(w.item)} — quest "${w.label}" needs it`);
+                    }
+                }
+            }
+            // Level what's equipped when the EXP is full and the wallet
+            // allows — the bonus is permanent and the quests keep paying
+            // while the item works.
+            if (this.settings.doShopping) {
+                for (let i = 0; i < oi.itemList.length; i++) {
+                    const item = oi.itemList[i];
+                    if (!item || !item.isActive || typeof item.canBuy !== 'function') continue;
+                    if (!item.canBuy()) continue;
+                    const lv = item.level || 0;
+                    try { item.buy(); } catch (e) { /* ignore */ }
+                    if ((item.level || 0) > lv) this.logAction(`Leveled ${this.oakItemName(i)} to ${item.level}`);
+                }
+            }
+        } catch (e) { this.logError(e, 'oakItemPass'); }
+    },
+
+    oakItemName(idx) {
+        const names = ['Magic Ball', 'Amulet Coin', 'Rocky Helmet', 'EXP Share', 'Sprayduck',
+            'Shiny Charm', 'Magma Stone', 'Cell Battery', 'Squirtbottle', 'Sprinklotad',
+            'Explosive Charge', 'Treasure Scanner'];
+        return names[idx] || `Oak Item #${idx}`;
+    },
+
     // Index of the best quest to BEGIN: actionable quests first (the bot
     // can drive them to completion), then by QP reward (the game's own
     // list sort), then by list order. Returns -1 when nothing is workable.
@@ -1438,6 +1562,17 @@ const GameplayBot = {
                 if (gate && !this.settings[gate]) continue;
                 const canC = q.constructor.canComplete;
                 if (typeof canC === 'function' && !canC.call(q.constructor)) continue;
+                // UseOakItemQuest: only workable when its item is — or can
+                // be — EQUIPPED. The quest counts the item's uses, and an
+                // item only gains uses while active; an item that is locked
+                // (the catch gate) or slot-less means a dead quest slot.
+                if (q.constructor.name === 'UseOakItemQuest') {
+                    try {
+                        const oi = App.game.oakItems;
+                        if (oi && q.item !== undefined && !oi.isActive(q.item)
+                            && !(oi.isUnlocked(q.item) && oi.hasAvailableSlot())) continue;
+                    } catch (e) { /* per-quest */ }
+                }
                 const g = this.goalFromQuest(q);
                 // A resting den quest (just failed, inside its rest window)
                 // is NOT begun: its goal yields in questListGoal too, so a
@@ -1516,6 +1651,27 @@ const GameplayBot = {
                 const g = this.dungeonGoalFor(q.dungeon);
                 if (g) return g;
                 return null;
+            }
+
+            case 'DefeatTemporaryBattleQuest': {
+                // Rival steps of a quest line (Team Rocket's Blue 5) and the
+                // odd list quest. Unlocked + winnable + off cooldown →
+                // challenge it (priority 0 usually gets there first; this is
+                // the line's own path when priority 0 deferred it behind the
+                // dex or a loss cooldown is still running). Unlocked but the
+                // party can't win it yet → the battle IS the step: grow the
+                // party on the best route, labeled so the overlay explains
+                // the grind instead of the line falling silent onto the
+                // default route. Locked → walk the battle's unlock chain.
+                const b = (typeof TemporaryBattleList !== 'undefined') ? TemporaryBattleList[q.temporaryBattle] : null;
+                if (!b) return null;
+                let unlocked = false;
+                try { unlocked = b.isUnlocked(); } catch (e) { unlocked = false; }
+                if (!unlocked) return this.findGymPrepGoal(b, 0);
+                if (this.canWinTemporaryBattle(b) && Date.now() >= (this.tempBattleCooldown[b.name] || 0)) {
+                    return { type: 'tempBattle', battle: b };
+                }
+                return { type: 'route', route: this.bestRoute(), region: this.c.region, prepFor: this.battleLabel(b) };
             }
 
             case 'GainTokensQuest': {
@@ -2766,7 +2922,7 @@ const GameplayBot = {
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
             case 'travel': base = `Traveling to ${this.regionName(this.c.highestRegion + 1)}`; break;
-            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}`; break;
+            case 'route': base = `Grinding Route ${g.route} (${this.regionName(g.region)})${g.via ? ` [${g.via}]` : ''}${g.huntName ? ` — hunting ${g.huntName}` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}${g.prepFor ? ` — preparing for ${g.prepFor}` : ''}`; break;
             default: base = g.type; break;
         }
         return g.questLine ? `${base} · ${g.questLine}` : base;
@@ -2796,6 +2952,7 @@ const GameplayBot = {
             goalText += `  ⚠ ${this.lastComputeError}`;   // frozen-goal warning
         }
         if (this.prepDiag) goalText += `  · prep: ${this.prepDiag}`;
+        if (this.questLineDiag) goalText += `  · line: ${this.questLineDiag}`;
         try {
             const dex = this.dexStatus();
             if (dex.active || this.settings.pokedexFirst) {
