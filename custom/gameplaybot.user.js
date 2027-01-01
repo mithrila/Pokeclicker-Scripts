@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.7.0
+// @version       0.7.1
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -82,7 +82,11 @@
  *                      the chain dungeon and the routes keep earning. A run
  *                      whose pathfinding froze (timer + encounters + chests
  *                      unchanged for 60s) is exited early instead of paying
- *                      the 300s cap. The cooldown paces the OPTIONAL pass
+ *                      the 300s cap — and the forced exit turns EAC's
+ *                      auto-dungeon OFF, because EAC re-enters the den the
+ *                      moment the player stands in the dungeon town, which
+ *                      wedged the bot in an endless exit → re-enter loop.
+ *                      The cooldown paces the OPTIONAL pass
  *                      and the dex hunt (which skips resting dens itself, so
  *                      a rare native can't spin the bot through immediate
  *                      re-entries) — it does NOT hold a quest-line or list
@@ -95,7 +99,10 @@
  *                      ball type an in-progress Buy Poké Balls quest asks
  *                      for. The catch rotation throws Poké Balls by default
  *                      and a quest's ball only while that quest is active —
- *                      reward Ultra/Master balls are never spent on routine
+ *                      the quest's ball is bought in its REMAINING cumulative
+ *                      need (stock already in the bag doesn't count toward
+ *                      the purchase quest), so a full bag can't stall it.
+ *                      Reward Ultra/Master balls are never spent on routine
  *                      captures — so no defeated Pokémon goes uncaptured
  *                      and the wallet isn't drained on premium balls.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
@@ -151,7 +158,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.7.0';
+const GAMEPLAYBOT_VERSION = '0.7.1';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -2711,6 +2718,17 @@ const GameplayBot = {
                     DungeonRunner.returnToTown();
                     DungeonGuides.endDungeon();
                 } catch (e) { this.logError(e, 'dungeonStall'); }
+                // Turn EAC's auto-dungeon OFF NOW: its loop re-enters the
+                // den the moment the player stands in the dungeon town
+                // (autoDungeon → canStartAutoDungeon → initializeDungeon),
+                // so leaving it on after a forced exit wedges the bot in an
+                // endless exit → re-enter loop — the Viridian Forest 59s
+                // stall only freed when the auto dungeon was stopped by
+                // hand. The run-end branch turns it off too, but the state
+                // can only leave the dungeon if EAC stops re-entering.
+                this.setAutoDungeon(false);
+                this.dungeonRunSig = null;              // re-arm the frozen window
+                this.dungeonRunMovedAt = now;
             }
             return;   // still running
         }
@@ -2883,6 +2901,11 @@ const GameplayBot = {
     // This is now the ONLY source of premium balls: Great/Ultra/Master are
     // bought (and the rotation throws them) only while a begun quest asks
     // for that type, so the wallet stays for Oak Items and key items.
+    // The quest counts CUMULATIVE purchases since it began — stock already
+    // in the bag does NOT count — so buy the quest's REMAINING need, not up
+    // to the stock floor: a bag already full of Great Balls when the quest
+    // begins (v0.6.9's unconditional stocking) would otherwise skip buying
+    // forever and leave the quest stuck at 0 progress.
     buyQuestBalls() {
         for (const q of this.c.quests) {
             if (q.constructor.name !== 'BuyPokeballsQuest') continue;
@@ -2891,13 +2914,18 @@ const GameplayBot = {
             const item = ItemList[GameConstants.Pokeball[ballValue]];
             if (!item) continue;
             try {
-                const count = this.getBallCount(ballValue);
-                if (count >= this.settings.ballKeep) continue;
-                let want = Math.min(this.settings.ballBatch, this.settings.ballKeep - count);
+                const init = q.initial ? q.initial() : null;
+                const bought = init === null ? 0 : (q.focus ? q.focus() : 0) - init;
+                const remaining = Math.max(0, q.amount - bought);
+                if (remaining <= 0) continue;
+                let want = Math.min(this.settings.ballBatch, remaining);
                 while (want > 0 && !App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) {
                     want = Math.floor(want / 2);
                 }
-                if (want > 0) item.buy(want);
+                if (want > 0) {
+                    item.buy(want);
+                    this.logAction(`Buying ${want.toLocaleString('en-US')} ${item.displayName || item.name} for the quest`);
+                }
             } catch (e) { this.logError(e, 'buyQuestBalls'); }
         }
     },
