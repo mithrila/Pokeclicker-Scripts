@@ -5,7 +5,7 @@
 // @description   Automatically mines the Underground with Bombs and the Chisel. Discharges a full battery and can sell diamond and gem treasures.
 // @copyright     https://github.com/Ephenia
 // @license       GPL-3.0 License
-// @version       3.0.0
+// @version       3.0.1
 
 // @homepageURL   https://github.com/Ephenia/Pokeclicker-Scripts/
 // @supportURL    https://github.com/Ephenia/Pokeclicker-Scripts/issues
@@ -87,15 +87,23 @@ function doAutoMine() {
     }
 
     const tools = underground.tools;
-    if (Mine.hiddenItemsIDSet(mine).size > 0) {
-        const bomb = tools.getTool(UndergroundToolType.Bomb);
-        if (bomb?.canUseTool()) {
-            tools.useTool(UndergroundToolType.Bomb, 0, 0);
-        }
-    } else {
-        const chisel = tools.getTool(UndergroundToolType.Chisel);
-        const tile = findChiselTile(mine);
-        if (tile && chisel?.canUseTool()) {
+    const bomb = tools.getTool(UndergroundToolType.Bomb);
+    const chisel = tools.getTool(UndergroundToolType.Chisel);
+
+    if (Mine.hiddenItemsIDSet(mine).size > 0 && bomb?.canUseTool()) {
+        // Buried treasures: clear tiles fast with the bomb. Destroyed
+        // items still count toward the layer, so this is the fastest
+        // search-while-clearing tool.
+        tools.useTool(UndergroundToolType.Bomb, 0, 0);
+    } else if (chisel?.canUseTool()) {
+        // The bomb costs 0.18 durability per use and regens slowly at
+        // low Underground levels — between bombs the chisel (0.02 per
+        // use) keeps the mine moving instead of idling for minutes.
+        // Finish partially-found treasures first (the chisel never
+        // destroys, so they yield the item itself), otherwise break a
+        // random unbroken tile to keep searching for buried ones.
+        const tile = findChiselTile(mine) || findRandomUnbrokenTile(mine);
+        if (tile) {
             tools.useTool(UndergroundToolType.Chisel, tile.x, tile.y);
         }
     }
@@ -121,6 +129,20 @@ function findChiselTile(mine) {
         }
     }
     return null;
+}
+
+function findRandomUnbrokenTile(mine) {
+    const candidates = [];
+    for (let index = 0; index < mine.grid.length; index++) {
+        if (mine.grid[index].layerDepth > 0) {
+            candidates.push(index);
+        }
+    }
+    if (candidates.length === 0) {
+        return null;
+    }
+    const index = candidates[Math.floor(Math.random() * candidates.length)];
+    return mine.getCoordinateForGridIndex(index);
 }
 
 function sellSellableTreasures() {
