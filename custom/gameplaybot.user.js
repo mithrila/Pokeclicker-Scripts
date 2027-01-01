@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.6.9
+// @version       0.7.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -53,8 +53,12 @@
  *                      claim completed quests (QP income), begin workable
  *                      ones into free slots (actionable first, then by
  *                      reward), recycle a dead or CLOGGED list, and yield
- *                      a den quest whose dungeon is resting — freeing its
- *                      slot for the short workable quests in the list.
+ *                      a den quest whose dungeon SKIPPED it (two straight
+ *                      failures — the party can't win it yet) — freeing
+ *                      its slot for the short workable quests in the list.
+ *                      The global run cooldown does NOT yield a quest
+ *                      goal: a line or list step that needs a clear
+ *                      re-enters the den as soon as the run ends.
  *                      Oak Items are equipped AS SOON AS they unlock —
  *                      the active quests' items first (a "Use Oak Item"
  *                      quest only counts an item's uses while it is
@@ -62,7 +66,10 @@
  *                      free slots: the bonuses are permanent and an item
  *                      only gains EXP while equipped, so a stocked slot
  *                      is a leveling slot. Equipped items are leveled
- *                      when the EXP and the wallet allow.
+ *                      when the EXP and the wallet allow; the overlay
+ *                      shows each equipped item's EXP progress, and the
+ *                      Log Book says when an item is EXP-full but the
+ *                      wallet is the thing holding it back.
  *    2b.Trainers     : challenge trainer battles (rivals etc.) when unlocked
  *                      — some expire once a badge is earned, so they outrank
  *                      gym challenges, and the bot grinds their unlock routes
@@ -75,17 +82,22 @@
  *                      the chain dungeon and the routes keep earning. A run
  *                      whose pathfinding froze (timer + encounters + chests
  *                      unchanged for 60s) is exited early instead of paying
- *                      the 300s cap. A den that is RESTING (just ran, or
- *                      failed enough to be skipped) yields its quest to the
- *                      short workable ones in the list — and the hunt's
- *                      dungeon target is paced the same way, so a rare
- *                      native can't spin the bot through immediate re-entries.
- *    4. Shopping     : keep Poké Balls AND Great Balls stocked (catching
- *                      drives attack, tokens, EVs, Pokédex and quests;
- *                      Great Balls add +5% catch rate and a faster
- *                      capture throw) and point every catch filter at the
- *                      best ball in stock, so no defeated Pokémon goes
- *                      uncaptured and no throw wastes a dry ball.
+ *                      the 300s cap. The cooldown paces the OPTIONAL pass
+ *                      and the dex hunt (which skips resting dens itself, so
+ *                      a rare native can't spin the bot through immediate
+ *                      re-entries) — it does NOT hold a quest-line or list
+ *                      step back: a step that needs a clear re-enters the
+ *                      moment the run ends, tokens permitting. Only a den
+ *                      that SKIPPED a quest (two straight failures) yields
+ *                      it, to the short workable ones in the list.
+ *    4. Shopping     : keep the Poké Ball baseline stocked (catching drives
+ *                      attack, tokens, EVs, Pokédex and quests) plus the
+ *                      ball type an in-progress Buy Poké Balls quest asks
+ *                      for. The catch rotation throws Poké Balls by default
+ *                      and a quest's ball only while that quest is active —
+ *                      reward Ultra/Master balls are never spent on routine
+ *                      captures — so no defeated Pokémon goes uncaptured
+ *                      and the wallet isn't drained on premium balls.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
  *                      same way EAC/AQC are orchestrated (the bot's setting
@@ -139,7 +151,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.6.9';
+const GAMEPLAYBOT_VERSION = '0.7.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -1297,7 +1309,7 @@ const GameplayBot = {
                 let text = '';
                 try { text = (q && (q.customDescription || q.defaultDescription)) || (q ? q.constructor.name : '') || ''; } catch (e) { /* ignore */ }
                 if (text.length > 60) text = `${text.slice(0, 60)}…`;
-                stalled = `${label} step ${step}: ${text} — ${goal ? 'den resting' : 'no actionable goal'}`;
+                stalled = `${label} step ${step}: ${text} — ${goal ? 'den skipped' : 'no actionable goal'}`;
             }
         }
         this.questLineDiag = stalled || '';
@@ -1317,22 +1329,25 @@ const GameplayBot = {
         return null;
     },
 
-    // A dungeon goal (a run, or the token-farm fallback for one) whose
-    // dungeon is RESTING — the global run cooldown is active (a run just
-    // started/ended) or the den failed enough to be skipped — yields: the
-    // bot works other goals (and the quests that pay them) until the rest
-    // expires, then retries with a party grown on the quests worked in
-    // between. Keying the yield off resting ALONE (not just failures)
-    // matters: a rare native's clear resets the fail counter, so a
-    // clearing-but-rare den would otherwise spin the bot forever. The
-    // yield never outlives the rest window.
+    // A dungeon goal (a run, or the token-farm fallback for one) whose den
+    // SKIPPED it — two straight failures, the party can't win it yet —
+    // yields: the bot works other goals (and the quests that pay them)
+    // until the skip expires, then retries with a party grown on the
+    // quests worked in between. The GLOBAL run cooldown deliberately does
+    // NOT yield a quest goal: it paces the OPTIONAL dungeon pass (priority
+    // 4 gates on it itself) and the dex hunt (which skips resting dens on
+    // its own — see dexHuntGoal), so a clearing-but-rare den can't spin
+    // the bot through immediate re-entries either way. A quest-line or
+    // list step that needs a clear re-enters the moment the run ends,
+    // tokens permitting — paying a route grind between every run while
+    // the wallet sits full was the wedge.
     questGoalYields(g) {
         if (!g) return false;
         let dName = null;
         if (g.type === 'dungeon') dName = g.dungeon;
         else if (g.tokenFarm && g.chainDungeon) dName = g.chainDungeon;
         if (!dName) return false;
-        return this.dungeonResting(dName);
+        return Date.now() < (this.dungeonSkipUntil[dName] || 0);
     },
 
     /* ========================================= quest list lifecycle =======
@@ -1549,12 +1564,30 @@ const GameplayBot = {
             }
             // Level what's equipped when the EXP is full and the wallet
             // allows — the bonus is permanent and the quests keep paying
-            // while the item works.
+            // while the item works. An item that is EXP-full but wallet-
+            // short is the silent stall ("not leveling"): say so, throttled
+            // per item, so the Log Book explains the hold instead of the
+            // item sitting at level 0 with no word.
             if (this.settings.doShopping) {
+                if (!this.oakLevelGateAt) this.oakLevelGateAt = {};
+                const now = Date.now();
                 for (let i = 0; i < oi.itemList.length; i++) {
                     const item = oi.itemList[i];
                     if (!item || !item.isActive || typeof item.canBuy !== 'function') continue;
-                    if (!item.canBuy()) continue;
+                    if (!item.canBuy()) {
+                        try {
+                            if (typeof item.hasEnoughExp === 'function' && item.hasEnoughExp()
+                                && typeof item.canAfford === 'function' && !item.canAfford()
+                                && now - (this.oakLevelGateAt[i] || 0) >= 5 * GameConstants.MINUTE) {
+                                this.oakLevelGateAt[i] = now;
+                                const cost = item.calculateCost();
+                                const amt = cost ? this.fmt(cost.amount) : '?';
+                                const cur = cost ? GameConstants.Currency[cost.currency] : null;
+                                this.logAction(`${this.oakItemName(i)} is EXP-full — ${cur === 'money' ? '$' + amt : `${amt} ${cur || ''}`.trim()} to level it`);
+                            }
+                        } catch (e) { /* per-item */ }
+                        continue;
+                    }
                     const lv = item.level || 0;
                     try { item.buy(); } catch (e) { /* ignore */ }
                     if ((item.level || 0) > lv) this.logAction(`Leveled ${this.oakItemName(i)} to ${item.level}`);
@@ -2798,16 +2831,13 @@ const GameplayBot = {
     /* ===================================================== shopping ====== */
 
     maybeShop() {
+        // The Poké Ball baseline (100 money) — catching drives attack,
+        // tokens, EVs, the dex and quests, and the rotation throws these
+        // by default. Premium balls are QUEST-driven only (buyQuestBalls):
+        // a 500-money Great Ball per throw drained the wallet the Oak
+        // Item levels (50k) and the stone/egg QP economy both need, and a
+        // reward Master Ball is too precious to spend on routine captures.
         this.buyBall(GameConstants.Pokeball.Pokeball, ItemList.Pokeball, this.settings.ballKeep, this.settings.ballBatch);
-        // Great Balls: +5% catch rate AND a faster capture throw (1000ms
-        // vs the Poké Ball's 1250ms) — every capture quest, token farm and
-        // dex hunt runs faster with them in stock. Money-gated like the
-        // rest (buyBall halves the batch until affordable), and Poké Balls
-        // stay stocked underneath as the fallback the game drops to when
-        // these run dry. Ultra Balls (2000 money) and Master Balls (2500
-        // QP — the stone/egg economy's currency) stay reward-driven; a
-        // Master Ball in stock IS used (bestStockedBall) — free 100% catches.
-        this.buyBall(GameConstants.Pokeball.Greatball, ItemList.Greatball, this.settings.ballKeep, this.settings.ballBatch);
         if (this.settings.doKeyItems) this.buyKeyItems();
         this.buyQuestBalls();
         if (this.settings.doCatchFilters) this.manageCatchFilters();
@@ -2850,6 +2880,9 @@ const GameplayBot = {
     },
 
     // BuyPokeballsQuest requests a specific ball type — restock that too.
+    // This is now the ONLY source of premium balls: Great/Ultra/Master are
+    // bought (and the rotation throws them) only while a begun quest asks
+    // for that type, so the wallet stays for Oak Items and key items.
     buyQuestBalls() {
         for (const q of this.c.quests) {
             if (q.constructor.name !== 'BuyPokeballsQuest') continue;
@@ -2871,52 +2904,38 @@ const GameplayBot = {
 
     // The game skips the capture throw entirely when the matched catch
     // filter's ball is None (the default for already-caught Pokémon: no
-    // re-captures → no tokens, no capture-quest progress), and a filter
-    // left on a ball that ran dry only ever throws the fallback. Point
-    // every enabled filter at the BEST ball in stock instead — (re)
-    // assignment fires when the filter has no ball, its ball ran dry, or
-    // a better ball is now stocked, so the throw always uses the best
-    // ball on hand and nothing churns once settled.
+    // re-captures → no tokens, no capture-quest progress). Point every
+    // enabled filter at the ROTATION ball — the default Poké Ball, or the
+    // type an in-progress Buy Poké Balls quest asks for. The game's own
+    // fallback (calculatePokeballToUse) drops to the next cheaper stocked
+    // ball when the rotation ball runs dry, so a filter never wastes a
+    // throw and nothing churns once the filters settle on the rotation.
     manageCatchFilters() {
         try {
             const pf = App.game.pokeballFilters;
             if (!pf || typeof pf.list !== 'function') return;
-            const best = this.bestStockedBall();
-            if (best === GameConstants.Pokeball.None) return;
-            const order = this.ballOrder();
+            const use = this.rotationBall();
             const list = pf.list() || [];
             for (const f of list) {
                 if (!f || typeof f.ball !== 'function') continue;
                 if (typeof f.enabled === 'function' && !f.enabled()) continue;
-                const cur = f.ball();
-                if (cur === best) continue;
-                if (cur === GameConstants.Pokeball.None
-                    || this.getBallCount(cur) === 0
-                    || order.indexOf(best) < order.indexOf(cur)) {
-                    f.ball(best);
-                }
+                if (f.ball() !== use) f.ball(use);
             }
         } catch (e) { this.logError(e, 'manageCatchFilters'); }
     },
 
-    // The balls the bot stocks, best catch first. Master Balls come from
-    // rewards and quest points — spent stock is used for free while it
-    // lasts, then the game's own fallback drops to the next stocked ball.
-    ballOrder() {
-        return [
-            GameConstants.Pokeball.Masterball,
-            GameConstants.Pokeball.Ultraball,
-            GameConstants.Pokeball.Greatball,
-            GameConstants.Pokeball.Pokeball,
-        ];
-    },
-
-    bestStockedBall() {
-        const order = this.ballOrder();
-        for (const b of order) {
-            if (this.getBallCount(b) > 0) return b;
+    // The ball the catch rotation throws: the type an in-progress
+    // BuyPokeballsQuest asks for (Great/Ultra/Master — bought and spent
+    // only while that quest runs), else the default Poké Ball. Reward
+    // stock is never spent on routine captures, and a Master Ball waits
+    // for the quest that wants one (the Team Rocket line pays one).
+    rotationBall() {
+        for (const q of this.c.quests) {
+            if (q.constructor.name !== 'BuyPokeballsQuest') continue;
+            const b = q.pokeball;
+            if (b !== undefined && b !== GameConstants.Pokeball.Pokeball) return b;
         }
-        return GameConstants.Pokeball.None;
+        return GameConstants.Pokeball.Pokeball;
     },
 
     getBallCount(ballType) {
@@ -3039,6 +3058,25 @@ const GameplayBot = {
         set('gb-stats', `ATK ${this.fmt(c.clickAttack)}  ·  🏅 ${c.badges}  ·  $${this.fmt(c.money)}  ·  ★${this.fmt(c.questPoints)}`);
         set('gb-res', `🎟️ ${this.fmt(c.tokens)} tokens  ·  ⚪ ${this.fmt(c.balls)} balls`);
         try {
+            // Oak Item leveling progress: each EQUIPPED item's level and
+            // EXP against the gate canBuy checks (exp >= expList[level]).
+            // An item pinned at its EXP cap with no level-up is the wallet
+            // holding it — the gb-stats line above shows the money.
+            const oi = App.game.oakItems;
+            const parts = [];
+            if (oi && oi.itemList) {
+                for (let i = 0; i < oi.itemList.length; i++) {
+                    const item = oi.itemList[i];
+                    if (!item || !item.isActive) continue;
+                    const lv = item.level || 0;
+                    if (item.maxLevel !== undefined && lv >= item.maxLevel) { parts.push(`${this.oakItemName(i)} MAX`); continue; }
+                    const need = item.expList ? item.expList[lv] : undefined;
+                    parts.push(`${this.oakItemName(i)} Lv${lv} ${Math.floor(item.exp || 0)}/${need === undefined ? '?' : need}`);
+                }
+            }
+            set('gb-oak', parts.length ? `Oak: ${parts.join(' · ')}` : 'Oak: none equipped');
+        } catch (e) { /* ignore */ }
+        try {
             // Activity script states: ✓ enabled AND injected this session,
             // ↻ flag set but not injected yet (restart picks it up), · off.
             set('gb-acts', GAMEPLAYBOT_ACTIVITIES
@@ -3155,6 +3193,7 @@ const GameplayBot = {
             `<div id="gb-where"></div>` +
             `<div id="gb-stats"></div>` +
             `<div id="gb-res"></div>` +
+            `<div id="gb-oak" style="color:#c9a0dc;"></div>` +
             `<div id="gb-acts" style="color:#aaa;"></div>` +
             `<div id="gb-deps" style="color:#aaa;"></div>` +
             `<div id="gb-log" style="margin-top:3px;border-top:1px dashed #555;padding-top:3px;color:#bbb;max-height:90px;overflow:auto;"></div>`;
