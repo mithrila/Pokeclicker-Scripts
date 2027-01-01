@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.7.2
+// @version       0.8.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -19,7 +19,7 @@
 // ==/UserScript==
 
 /* ============================================================================
- *  GAMEPLAY BOT  (Phase 2 — core loop + activity orchestration)
+ *  GAMEPLAY BOT  (Phase 2 complete — core loop + activity orchestration + gym repeats)
  * ----------------------------------------------------------------------------
  *  The bot is the decision-maker. It does NOT re-implement clicking, gym
  *  battles, or dungeon pathfinding — those are delegated to the existing
@@ -35,6 +35,20 @@
  *                      access gates — e.g. Indigo Plateau for the Elite
  *                      Four) -> challenge each gym once unlocked and
  *                      beatable -> beat the Champion -> advance region.
+ *                      Once the region's Elite Four has fallen, idle time
+ *                      becomes GYM REPEATS: EAC's auto-gym loops the
+ *                      region's best gym — its auto-gym override pays the
+ *                      FULL money reward per win and charges nothing —
+ *                      while the gym's Clear Gym achievements (10/100/
+ *                      1000 clears, weights 1/2/3) feed its region's
+ *                      achievement pool: a PERMANENT global multiplier on
+ *                      exp, money, dungeon tokens and click attack for the
+ *                      rest of the run. Sessions run in batches of 10 wins
+ *                      (one achievement tier) so quests, hunts and dens
+ *                      still get their windows between batches; a gym that
+ *                      exhausted its pool (1000 clears) is skipped — money
+ *                      alone isn't worth a session; a loss paces the retry
+ *                      like a progression gym.
  *    2. Quests       : follow the active quest line's current quest (route
  *                      grinding, gym challenges, dungeon runs, talking to
  *                      NPCs, capturing a specific Pokémon on its spawn
@@ -162,12 +176,13 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.7.2';
+const GAMEPLAYBOT_VERSION = '0.8.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
     gymThreshold: 1.0,     // caution: challenge a gym when teamHP * this fits in GYM_TIME damage
     doGyms: true,          // challenge gyms for badges (progression)
+    doGymRepeats: true,    // repeat gyms after the Elite Four (achievement buff + money)
     doTravel: true,        // advance to the next region when able
     doQuests: true,        // prioritize gym/dungeon/token quests
     doDungeons: true,      // run dungeons for tokens/loot/EVs
@@ -195,6 +210,7 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'tickRate',        label: 'Decision interval (ms)',            type: 'number', min: 250,  max: 10000, step: 250 },
     { key: 'gymThreshold',    label: 'Gym challenge caution (× gym team HP)', type: 'number', min: 0.25, max: 3, step: 0.05 },
     { key: 'doGyms',          label: 'Challenge gyms (progression)',      type: 'bool' },
+    { key: 'doGymRepeats',    label: 'Repeat gyms after the Elite Four (buff + money)', type: 'bool' },
     { key: 'doTravel',        label: 'Advance regions when ready',        type: 'bool' },
     { key: 'doQuests',        label: 'Follow quest line & active quests', type: 'bool' },
     { key: 'doDungeons',      label: 'Run dungeons',                      type: 'bool' },
@@ -246,6 +262,13 @@ const GAMEPLAYBOT_ACTIVITIES = [
     { key: 'doPokerus',      script: 'perkypokeruspandemic', label: 'PKRS' },
 ];
 
+// How many wins one gym-repeat session runs before the bot releases the
+// session and re-evaluates its goals. 10 matches the first Clear Gym
+// achievement tier (10 clears), so each batch lands a visible achievement
+// milestone — and the release window lets quests/hunts/dens claim the bot
+// between batches instead of an endless free-restart loop.
+const GAMEPLAYBOT_GYM_REPEAT_BATCH = 10;
+
 // How many of each needed egg item to keep in stock. The hatchery consumes an
 // egg per placement; the bot re-tops between ticks, so a small buffer keeps the
 // pipeline flowing without draining quest points.
@@ -267,6 +290,10 @@ const GameplayBot = {
 
     pendingGym: null,         // { gym } while a bot-started gym battle runs
     gymCooldown: {},          // townName -> timestamp (ms) after a loss
+    gymRepeatActive: false,   // an EAC auto-gym repeat session is armed/running
+    gymRepeatEntered: false,  // gs === gym was observed during the session
+    gymRepeatGym: null,       // the gym the session is repeating
+    gymRepeatWinsAtStart: 0,  // clears at arm time (batch-release threshold)
     pendingTempBattle: null,  // { battle } while a bot-started trainer battle runs
     tempBattleCooldown: {},   // battleName -> timestamp (ms) after a loss
     tempBattleLosses: {},     // battleName -> consecutive losses (paces retries)
@@ -694,7 +721,13 @@ const GameplayBot = {
 
         // --- States already in progress: hold the course ---
         if (gs === GameConstants.GameState.gym) {
-            return this.pendingGym ? { type: 'gym', gym: this.pendingGym.gym } : { type: 'wait', reason: 'gym' };
+            if (this.pendingGym) return { type: 'gym', gym: this.pendingGym.gym };
+            // A gym-repeat session keeps its goal identity while the run
+            // loops (EAC re-enters between wins, so the state never leaves
+            // 'gym') — the overlay and Log Book show what's actually
+            // happening instead of a bare "waiting".
+            if (this.gymRepeatActive && this.gymRepeatGym) return { type: 'gymRepeat', gym: this.gymRepeatGym };
+            return { type: 'wait', reason: 'gym' };
         }
         if (gs === GameConstants.GameState.dungeon) {
             return { type: 'dungeon', dungeon: this.activeDungeonName };
@@ -869,7 +902,18 @@ const GameplayBot = {
             }
         }
 
-        // 5. Default: grind the best route
+        // 5. Gym repeats (post-Elite Four): the league is down and nothing
+        // else needs the bot — repeat the region's best gym. EAC's auto-gym
+        // pays the FULL money reward per win and charges nothing, and the
+        // Clear Gym achievements (10/100/1000 clears) feed the region's
+        // achievement pool: a permanent global multiplier on exp, money,
+        // dungeon tokens and click attack for the rest of the run.
+        if (this.settings.doGymRepeats) {
+            const rg = this.gymRepeatGoal();
+            if (rg) return rg;
+        }
+
+        // 6. Default: grind the best route
         return { type: 'route', route: this.bestRoute(), region: this.c.region, via: 'grind' };
     },
 
@@ -897,6 +941,44 @@ const GameplayBot = {
                 } else {
                     this.challengeGym(gym);
                 }
+                break;
+            }
+
+            case 'gymRepeat': {
+                const gym = goal.gym;
+                if (gs === GameConstants.GameState.gym) {
+                    // Session running: EAC clicks and re-enters between
+                    // wins; just keep the autoclicker on. Target drift
+                    // (selection would prefer another gym) is picked up at
+                    // session end — mid-session retargeting would churn the
+                    // run for a rare, slow-moving change.
+                    this.setAutoClick(true);
+                    break;
+                }
+                this.setAutoDungeon(false);
+                this.setAutoGym(false);
+                this.setAutoClick(true);
+                const townName = this.gymAccessTown(gym);
+                if (townName && !MapHelper.isTownCurrentLocation(townName)) {
+                    MapHelper.moveToTown(townName);     // arrive first, arm next tick
+                    break;
+                }
+                // EAC's auto-gym indexes the gyms in the CURRENT town's
+                // content (autoGymSelect) — find the gym's slot there.
+                const idx = this.gymSlotIndex(gym);
+                if (idx === null) {
+                    // Not in this town's content (shouldn't happen): pace
+                    // it out instead of churning the goal every tick.
+                    this.gymCooldown[gym.town] = Date.now() + 30 * GameConstants.SECOND;
+                    break;
+                }
+                this.setAutoGymSelect(idx);
+                this.gymRepeatActive = true;
+                this.gymRepeatEntered = false;
+                this.gymRepeatGym = gym;
+                try { this.gymRepeatWinsAtStart = gym.clears(); } catch (e) { this.gymRepeatWinsAtStart = 0; }
+                this.setAutoGym(true);
+                this.logAction(`Repeating ${gym.leaderName}'s Gym (${this.gymRepeatWinsAtStart} clears) — feeding the ${this.regionName(this.c.region)} achievement pool`);
                 break;
             }
 
@@ -1073,6 +1155,127 @@ const GameplayBot = {
             if (parent && MapHelper.accessToTown(parent.name)) return parent.name;
         } catch (e) { /* ignore */ }
         return null;
+    },
+
+    /* ------------------------------------------- gym repeats (post-E4) ==== */
+
+    // Has the current region's Elite Four fallen? Gym repeats are held
+    // until then: the league chain IS the progression, and repeats are
+    // the post-league grind for the permanent achievement buff. Every
+    // region's gym list carries its Elite (and Champion) entries, so
+    // this generalizes per region; a region without Elite entries simply
+    // never unlocks repeats.
+    eliteFourDown() {
+        try {
+            const names = (GameConstants.RegionGyms && GameConstants.RegionGyms[this.c.region]) || [];
+            let found = false;
+            for (const name of names) {
+                if (!name || name.indexOf('Elite') === -1) continue;
+                found = true;
+                const gym = GymList[name];
+                if (!gym) return false;
+                if (!App.game.badgeCase.hasBadge(gym.badgeReward)) return false;
+            }
+            return found;
+        } catch (e) {
+            this.logError(e, 'eliteFourDown');
+            return false;
+        }
+    },
+
+    // Pick the gym worth a repeat session: the best money-per-second
+    // among the region's gyms whose Clear Gym achievements are still
+    // incomplete (a fully-fed gym gives money but no more buff — the
+    // route grind covers idle time instead). EAC's auto-gym pays the
+    // FULL moneyReward per win and charges nothing, so value is the
+    // reward divided by the estimated win time.
+    gymRepeatGoal() {
+        if (!this.eliteFourDown()) return null;
+        const now = Date.now();
+        let best = null;
+        let bestScore = 0;
+        try {
+            const names = (GameConstants.RegionGyms && GameConstants.RegionGyms[this.c.region]) || [];
+            for (const name of names) {
+                const gym = GymList[name];
+                if (!gym || typeof gym.isUnlocked !== 'function' || !gym.isUnlocked()) continue;
+                if (!this.gymAccessTown(gym)) continue;                    // unreachable for now
+                if (now < (this.gymCooldown[gym.town] || 0)) continue;     // lost here recently
+                if (!this.isGymBeatable(gym)) continue;                     // too strong right now
+                if (!this.gymFeedsAchievements(gym)) continue;              // pool exhausted
+                const score = this.gymRepeatScore(gym);
+                if (score > bestScore) { best = gym; bestScore = score; }
+            }
+        } catch (e) {
+            this.logError(e, 'gymRepeatGoal');
+        }
+        return best ? { type: 'gymRepeat', gym: best } : null;
+    },
+
+    // Do this gym's repeat achievements still feed the region's pool?
+    // Every gym carries three Clear Gym achievements (10/100/1000
+    // clears, weights 1/2/3) toward its region's pool — Achievement-
+    // Handler applies achievementBonus() as a PERMANENT global
+    // multiplier on exp, money, dungeon tokens and click attack. Once
+    // all three are done (1000 clears) the gym grants money only.
+    // Secret achievements (bonus 0) don't count — e.g. Champion Blue's
+    // 123,456-clear secret feeds nothing.
+    gymFeedsAchievements(gym) {
+        try {
+            const idx = GameConstants.getGymIndex(gym.town);
+            for (const a of (AchievementHandler.achievementList || [])) {
+                const r = a.property;
+                if (!(r instanceof ClearGymRequirement) || r.gymIndex !== idx) continue;
+                if (a instanceof SecretAchievement) continue;
+                if (!a.isCompleted()) return true;
+            }
+            return false;
+        } catch (e) {
+            this.logError(e, 'gymFeedsAchievements');
+            return false;
+        }
+    },
+
+    // Money per estimated win-second. Mirrors canWinTimedBattle's
+    // capacity math: totalHP / (clickAttack × click multiplier ×
+    // ticks-per-second), capped at the 30s gym timer (GYM_TIME).
+    gymRepeatScore(gym) {
+        try {
+            const list = gym.getPokemonList();
+            let totalHP = 0;
+            for (const p of (list || [])) totalHP += (p.maxHealth || 0);
+            const atk = Math.max(1, this.c.clickAttack || 0);
+            const ec = this.EC;
+            const mult = Math.max(1, (ec && ec.autoClickMultiplier) || 1);
+            const tps = Math.max(1, (ec && ec.ticksPerSecond) || 10);
+            const estSec = Math.max(1, Math.min((GameConstants.GYM_TIME || 30000) / 1000, totalHP / (atk * mult * tps)));
+            return (gym.moneyReward || 0) / estSec;
+        } catch (e) {
+            this.logError(e, 'gymRepeatScore');
+            return 0;
+        }
+    },
+
+    // EAC's auto-gym indexes the gyms in the CURRENT town's content
+    // (autoGymSelect → autoGym() picks gymList[min(select, len-1)]).
+    // Find the gym's slot there; null when it isn't in this town.
+    gymSlotIndex(gym) {
+        try {
+            const content = (player.town && player.town.content) || [];
+            const gyms = content.filter((c) => c && c.constructor && c.constructor.name === 'Gym' && c.isUnlocked());
+            const i = gyms.indexOf(gym);
+            return i >= 0 ? i : null;
+        } catch (e) {
+            this.logError(e, 'gymSlotIndex');
+            return null;
+        }
+    },
+
+    setAutoGymSelect(idx) {
+        const ec = this.EC;
+        if (!ec) return;
+        ec.autoGymSelect = idx;
+        try { localStorage.setItem('autoGymSelect', idx); } catch (e) { /* ignore */ }
     },
 
     // Badge already earned? (small guard around the observable)
@@ -2687,6 +2890,45 @@ const GameplayBot = {
     /* ==================================================== tracking ======= */
 
     trackGym(gs) {
+        // Gym-repeat sessions: EAC's auto-gym loops the gym internally —
+        // gs stays 'gym' between wins and pendingGym tracking doesn't
+        // apply. Watch the session instead: a batch of GAMEPLAYBOT_GYM_
+        // REPEAT_BATCH wins (or an exhausted achievement pool) releases
+        // the session so the bot's other goals get their windows; an
+        // unexpected end (a loss, a manual stop) paces the retry like a
+        // progression gym.
+        if (this.gymRepeatActive) {
+            if (gs === GameConstants.GameState.gym) {
+                this.gymRepeatEntered = true;
+                let clearsNow = null;
+                try { clearsNow = this.gymRepeatGym ? this.gymRepeatGym.clears() : null; } catch (e) { /* ignore */ }
+                const gained = clearsNow !== null ? clearsNow - (this.gymRepeatWinsAtStart || 0) : 0;
+                const exhausted = clearsNow !== null && clearsNow >= GameConstants.ACHIEVEMENT_DEFEAT_GYM_VALUES[2];
+                if (exhausted || gained >= GAMEPLAYBOT_GYM_REPEAT_BATCH) {
+                    this.logAction(`Repeat batch done (${clearsNow} clears on ${this.gymRepeatGym ? this.gymRepeatGym.town : '?'}) — re-evaluating goals`);
+                    this.gymRepeatActive = false;
+                    this.gymRepeatEntered = false;
+                    this.setAutoGym(false);      // the in-flight run ends naturally
+                }
+                return;
+            }
+            if (this.gymRepeatEntered) {
+                // The session ended without the bot ending it (lost /
+                // manual stop): pace the retry so the bot grinds instead
+                // of re-arming straight into another loss.
+                const g = this.gymRepeatGym;
+                this.gymRepeatActive = false;
+                this.gymRepeatEntered = false;
+                if (g) {
+                    this.gymCooldown[g.town] = Date.now() + 30 * GameConstants.SECOND;
+                    this.logAction(`Repeat session on ${g.town} ended — grinding to get stronger`);
+                }
+                this.setAutoGym(false);
+                return;
+            }
+            return;                             // still arming — EAC hasn't entered
+        }
+
         const pg = this.pendingGym;
         if (!pg) return;
         if (gs === GameConstants.GameState.gym) return;   // still battling
@@ -3021,7 +3263,13 @@ const GameplayBot = {
         if (ec.autoGymState() === on) return;
         ec.autoGymState(on);
         try { localStorage.setItem('autoGymState', on); } catch (e) { /* ignore */ }
-        if (!on) { try { GymRunner.autoRestart(false); } catch (e) { /* ignore */ } }
+        if (!on) {
+            try { GymRunner.autoRestart(false); } catch (e) { /* ignore */ }
+            // Any repeat session dies with the toggle — trackGym's end
+            // branch (or the next gymRepeat goal) owns the re-arm.
+            this.gymRepeatActive = false;
+            this.gymRepeatEntered = false;
+        }
         try { ec.toggleAutoClickerLoop(); } catch (e) { /* ignore */ }
         this.paintButton('auto-gym-start', on, 'Auto Gym');
     },
@@ -3061,6 +3309,7 @@ const GameplayBot = {
         switch (g.type) {
             case 'wait': base = `Waiting (${g.reason || 'idle'})`; break;
             case 'gym': base = `Challenging ${g.gym ? g.gym.leaderName : '?'}'s Gym`; break;
+            case 'gymRepeat': base = `Repeating ${g.gym ? g.gym.leaderName : '?'}'s Gym [post-league]`; break;
             case 'dungeon': base = `Running the ${g.dungeon || '?'} dungeon${g.via ? ` [${g.via}${g.purpose ? `: ${g.purpose}` : ''}]` : ''}${g.evoFor ? ` → ${g.evoFor}` : ''}`; break;
             case 'talkNPC': base = `Talking to an NPC in ${g.town}`; break;
             case 'tempBattle': base = `Challenging ${g.battle ? this.battleLabel(g.battle) : 'a Trainer'}`; break;
