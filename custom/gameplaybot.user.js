@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.10.0
+// @version       0.11.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -138,6 +138,18 @@
  *                      it the moment the wallet covers it — the target
  *                      is the only unconstrained claimant, so savings
  *                      always complete first.
+ *    4b.Gems         : the Gem Case (Earth Badge) opens 18 per-type
+ *                      wallets — battle wins pay the defeated Pokémon's
+ *                      type (double for single-type), mine plates sell
+ *                      for type gems. The bot buys every affordable gem
+ *                      DEAL (flutes, Mega Stones, Silvally forms, the
+ *                      Deoxys/Magikarp gem deals — Heat-badge gated),
+ *                      then mops up with type UPGRADES (+0.1 matchup
+ *                      multiplier per level, max 10, (level+1)×500 gems
+ *                      of that type). A GainGemsQuest steers the
+ *                      DEFAULT GRIND to the hardest one-shottable route
+ *                      whose spawns include that type; the goal line
+ *                      shows the wallet total or the quest's progress.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
  *                      same way EAC/AQC are orchestrated (the bot's setting
@@ -214,7 +226,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.10.0';
+const GAMEPLAYBOT_VERSION = '0.11.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -227,6 +239,7 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     dungeonInterval: 180,  // seconds between optional dungeon runs
     doShopping: true,      // auto-buy balls (Poké + Great) and shop items
     doShopPokemon: true,   // save for + buy shop Pokémon (auto, cheapest first)
+    doGems: true,          // gem deals + type upgrades + gem-quest grind bias
     doKeyItems: true,      // auto-buy key items with quest points
     doTempBattles: true,   // challenge trainer battles (rival Gary & co.)
     doCatchFilters: true,  // give every catch filter a ball (no wasted kills)
@@ -256,6 +269,7 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'dungeonInterval', label: 'Dungeon interval (seconds)',        type: 'number', min: 30,   max: 3600,  step: 30 },
     { key: 'doShopping',      label: 'Auto-shop Poké Balls',              type: 'bool' },
     { key: 'doShopPokemon',   label: 'Save for & buy shop Pokémon (auto)', type: 'bool' },
+    { key: 'doGems',          label: 'Gem automation (deals, upgrades, gem quests)', type: 'bool' },
     { key: 'doKeyItems',      label: 'Auto-buy key items (quest points)', type: 'bool' },
     { key: 'doTempBattles',   label: 'Challenge trainer battles',         type: 'bool' },
     { key: 'doCatchFilters',  label: 'Manage catch filters (balls)',      type: 'bool' },
@@ -388,6 +402,11 @@ const GameplayBot = {
     lastShopMonDiag: null,    // last LOGGED shop-Pokémon diagnostic
     lastShopMonDiagAt: 0,
     shopMonDoneLogged: false, // "every shop Pokémon is owned" logged once
+    gemDiag: null,            // live gem diagnostic (goal line)
+    lastGemDiag: null,        // last LOGGED gem diagnostic
+    lastGemDiagAt: 0,
+    gemUnlockedLogged: false, // "Gem Case open" logged once
+    gemMaxLogged: {},         // "type:effect" columns whose upgrades maxed (logged once)
     depsRetryAt: 0,
     restartPending: false,
 
@@ -1260,8 +1279,9 @@ const GameplayBot = {
             if (rg) return rg;
         }
 
-        // 6. Default: grind the best route
-        return { type: 'route', route: this.bestRoute(), region: this.c.region, via: 'grind' };
+        // 6. Default: grind the best route — the gem quest's type route
+        //    when a GainGemsQuest is active (v0.11.0), else the best.
+        return { type: 'route', route: this.grindRoute(), region: this.c.region, via: 'grind' };
     },
 
     executeGoal(gs) {
@@ -3201,6 +3221,17 @@ const GameplayBot = {
     // and test against click attack - what the autoclicker actually deals
     // per hit - not the party's base attack stat.
     bestRoute() {
+        return this.oneShotRoute(null, true);
+    },
+
+    // The one-shot scan behind bestRoute (v0.11.0 refactor): scan the
+    // region's insertion list BACKWARDS for the hardest accessible route
+    // whose HP fits in one click attack, with an optional per-route
+    // filter. withFallback keeps bestRoute's behavior (stay on the
+    // current route, else the easiest accessible); the gem variant
+    // passes false so "no qualifying route" is null and the caller can
+    // fall back to the unfiltered best.
+    oneShotRoute(passesFilter, withFallback) {
         const region = this.c.region;
         try {
             const all = Routes.getRoutesByRegion(region) || [];
@@ -3208,16 +3239,67 @@ const GameplayBot = {
             for (let i = all.length - 1; i >= 0; i--) {
                 const r = all[i];
                 if (!r || !MapHelper.accessToRoute(r.number, region)) continue;
+                if (passesFilter && !passesFilter(r)) continue;
                 let hp = Infinity;
                 try { hp = PokemonFactory.routeHealth(r.number, region); } catch (e) { /* ignore */ }
                 if (hp < atk) return r.number;
             }
+            if (!withFallback) return null;
             // Nothing one-shottable: stay on the current route (grinding
             // still progresses, just slower), else the easiest accessible.
             if (player.route && player.route > 0 && MapHelper.accessToRoute(player.route, region)) return player.route;
             for (const r of all) { if (r && MapHelper.accessToRoute(r.number, region)) return r.number; }
-        } catch (e) { this.logError(e, 'bestRoute'); }
-        return player.route || 1;
+        } catch (e) { this.logError(e, 'oneShotRoute'); }
+        return withFallback ? (player.route || 1) : null;
+    },
+
+    // The gem-grind route (v0.11.0): the hardest one-shottable route
+    // whose spawns include a Pokémon of `type` — every win there pays
+    // the gem quest's wallet (single-type spawns pay double). Water
+    // spawns follow the game's rod gate (RouteHelper), same as
+    // findRouteForPokemon. Null when no qualifying route exists — the
+    // caller falls back to the unfiltered best.
+    gemRoute(type) {
+        return this.oneShotRoute((r) => this.routeHasType(r, type), false);
+    },
+
+    // Does the route spawn a Pokémon of `type`? Without the pokemonMap
+    // global the filter is a no-op (true — the scan degrades to
+    // bestRoute). Spawn arrays: land / headbutt / water (the same keys
+    // findRouteForPokemon reads); water needs the rod unless the route
+    // has no land spawns at all.
+    routeHasType(r, type) {
+        try {
+            if (typeof pokemonMap === 'undefined') return true;
+            const p = r.pokemon;
+            if (!p) return false;
+            const land = p.land || [];
+            const names = land.concat(p.headbutt || []);
+            if (this.hasFishingRod() || land.length === 0) {
+                names.push(...(p.water || []));
+            }
+            return names.some((n) => {
+                const pk = pokemonMap[n];
+                return !!(pk && pk.type && pk.type.indexOf(type) >= 0);
+            });
+        } catch (e) { return true; }
+    },
+
+    // The default grind's route: the gem quest's type route when one is
+    // active (doGems on, gems accessible, a qualifying route exists),
+    // else the plain bestRoute. Prep/token-farm/chain goals keep
+    // bestRoute — only the pure grind follows the gem quest.
+    grindRoute() {
+        try {
+            if (this.settings.doGems) {
+                const q = this.activeGainGemsQuest();
+                if (q) {
+                    const r = this.gemRoute(q.type);
+                    if (r !== null && r !== undefined) return r;
+                }
+            }
+        } catch (e) { this.logError(e, 'grindRoute'); }
+        return this.bestRoute();
     },
 
     /* ======================================================= actions ==== */
@@ -3521,6 +3603,10 @@ const GameplayBot = {
         // target's reserve (shopMonSpendable).
         if (this.settings.doKeyItems) this.buyKeyItems();
         this.shopPokemonPass();
+        // Gems: a separate currency family — no reserve interplay with the
+        // money/QP savings above. Deals + type upgrades (doGems) spend the
+        // per-type wallets; the wallet/gem-quest note runs regardless.
+        this.gemPass();
         // The Poké Ball baseline (100 money) — catching drives attack,
         // tokens, EVs, the dex and quests, and the rotation throws these
         // by default. Premium balls are QUEST-driven only (buyQuestBalls):
@@ -3769,6 +3855,233 @@ const GameplayBot = {
         }
     },
 
+    /* ============================================================ gems === */
+
+    // The gem pipeline (v0.11.0): the Gem Case (Earth Badge) opens 18
+    // per-type wallets — every battle win pays the defeated Pokémon's
+    // type (×2 single-type), Chaos Cavern plates sell for type gems,
+    // and the sinks are gem DEALS (flutes, Mega Stones, Silvally forms,
+    // the Deoxys/Magikarp gem deals) and type UPGRADES (+0.1 matchup
+    // multiplier per level, max 10, (level+1)×500 gems of that type).
+    // Deals buy first, upgrades mop up the rest; a gem quest steers the
+    // default grind to routes that actually pay its type. The wallet
+    // note runs even with doGems off — seeing is free.
+    gemPass() {
+        let gems;
+        try { gems = App.game.gems; } catch (e) { gems = null; }
+        if (!gems) { this.setGemDiag(null); return; }
+        let open = false;
+        try { open = !!(gems.canAccess && gems.canAccess()); } catch (e) { open = false; }
+
+        // One-time unlock note (the Earth Badge grants the Gem Case).
+        if (open && !this.gemUnlockedLogged) {
+            this.gemUnlockedLogged = true;
+            this.logAction('Gems unlocked — the Gem Case is open (Earth Badge): gem deals, type upgrades and gem quests go live');
+        }
+
+        // The spenders only run with the Gem Case open — locked wallets
+        // are all zero (gainGems no-ops without it), so the passes would
+        // be dead weight. The disableGems challenge pauses them too.
+        if (this.settings.doGems && open) {
+            try {
+                const chal = App.game.challenges;
+                const gemsOff = !!(chal && chal.list && chal.list.disableGems && chal.list.disableGems.active());
+                if (!gemsOff) {
+                    this.gemDealPass();
+                    this.gemUpgradePass();
+                }
+            } catch (e) { this.logError(e, 'gemPass'); }
+        }
+
+        this.setGemDiag(this.gemDiagText(gems));
+    },
+
+    // The goal-line gem note: the active gem quest's progress while one
+    // drives the grind, else the wallet summary (total + the top three
+    // types), plus a note while flutes burn gems (flutes consume gems
+    // continuously — a burning flute is part of the gem economy).
+    gemDiagText(gems) {
+        try {
+            if (!gems.canAccess || !gems.canAccess()) return null;
+            let text = null;
+            const q = this.settings.doGems ? this.activeGainGemsQuest() : null;
+            if (q) {
+                const p = this.gainGemsProgress(q);
+                text = `gem quest ${this.gemTypeName(q.type)} ${this.fmt(p.done)}/${this.fmt(p.amount)}`;
+            } else {
+                let total = 0;
+                const top = [];
+                const nTypes = this.gemNTypes(gems);
+                for (let t = 0; t < nTypes; t++) {
+                    let amt = 0;
+                    try { amt = gems.gemWallet[t] ? gems.gemWallet[t]() : 0; } catch (e) { /* ignore */ }
+                    total += amt;
+                    if (amt > 0) top.push([this.gemTypeName(t), amt]);
+                }
+                top.sort((a, b) => b[1] - a[1]);
+                const tops = top.slice(0, 3).map((pair) => `${pair[0]} ${this.fmt(pair[1])}`).join(', ');
+                text = `${this.fmt(total)} total${tops ? ` · top ${tops}` : ''}`;
+            }
+            try {
+                if (typeof FluteEffectRunner !== 'undefined' && FluteEffectRunner.numActiveFlutes) {
+                    const n = FluteEffectRunner.numActiveFlutes();
+                    if (n > 0) text += ` · ${n} flute${n > 1 ? 's' : ''} burning`;
+                }
+            } catch (e) { /* ignore */ }
+            return text;
+        } catch (e) { return null; }
+    },
+
+    // Gem deals: every shop's affordable deal buys this tick (the plan's
+    // "buy all affordable" — per-type wallets mean a deal only fires when
+    // that type is saturated). Two gates: the HEAT badge (GemDeals.use
+    // notifies without it — calling un-gated would spam a notification
+    // every tick) and the disableGems challenge (checked in gemPass for
+    // both passes — the same rule canBuyGemUpgrade applies to upgrades).
+    // The Deoxys/Magikarp-Brown-Stripes deals self-retire once the QP
+    // shop versions are owned (same PokemonItem → sold out).
+    gemDealPass() {
+        try {
+            if (typeof GemDeals === 'undefined' || typeof GameConstants.GemShops === 'undefined') return;
+            if (typeof BadgeEnums === 'undefined') return;
+            try { if (!App.game.badgeCase.hasBadge(BadgeEnums.Heat)) return; } catch (e) { return; }
+            const shops = Object.values(GameConstants.GemShops).filter((v) => typeof v === 'number');
+            for (const shop of shops) {
+                const deals = GemDeals.getDeals(shop) || [];
+                for (let i = 0; i < deals.length; i++) {
+                    const deal = deals[i];
+                    if (!deal || !deal.item || !deal.item.itemType) continue;
+                    if (!GemDeals.canUse(shop, i)) continue;
+                    const label = deal.item.itemType.displayName || deal.item.itemType.name || 'deal';
+                    GemDeals.use(shop, i, 1);
+                    const cost = this.gemDealCostText(deal);
+                    this.logAction(`Gems: traded ${cost} for ${label}`);
+                    this.notify('success', 'Gem deal', `Traded <b>${cost}</b> for <b>${label}</b>.`);
+                }
+            }
+        } catch (e) { this.logError(e, 'gemDealPass'); }
+    },
+
+    gemDealCostText(deal) {
+        try {
+            return (deal.gems || []).map((g) => `${this.fmt(g.amount)} ${this.gemTypeName(g.gemType)} gems`).join(' + ');
+        } catch (e) { return 'gems'; }
+    },
+
+    // Type upgrades: +0.1 to the ATTACKER type's matchup multiplier per
+    // level (TypeHelper.getAttackModifier), max 10, cost (level+1)×500
+    // gems of THAT type. Every valid column (present in the type matrix,
+    // Gems.isValidUpgrade) buys one level per tick while its wallet
+    // covers the next — cheapest levels first by construction. Deals ran
+    // first this tick, so upgrades spend the remainder (the accepted
+    // trade: a level can dip a wallet a hair below a pending mega-deal,
+    // deferring it one tick). A column maxing out logs once.
+    gemUpgradePass() {
+        try {
+            const gems = App.game.gems;
+            const nTypes = this.gemNTypes(gems);
+            const nEffects = (gems.constructor && gems.constructor.nEffects) || 4;
+            for (let t = 0; t < nTypes; t++) {
+                for (let e = 0; e < nEffects; e++) {
+                    try {
+                        if (!gems.isValidUpgrade(t, e)) continue;
+                        if (gems.hasMaxUpgrade(t, e)) continue;
+                        if (!gems.canBuyGemUpgrade(t, e)) continue;
+                        gems.buyGemUpgrade(t, e);
+                        if (gems.hasMaxUpgrade(t, e)) {
+                            const key = `${t}:${e}`;
+                            if (!this.gemMaxLogged[key]) {
+                                this.gemMaxLogged[key] = true;
+                                this.logAction(`Gems: ${this.gemTypeName(t)} ${this.gemEffectName(e)} upgrades maxed (10 levels)`);
+                            }
+                        }
+                    } catch (e2) { /* per-column */ }
+                }
+            }
+        } catch (e) { this.logError(e, 'gemUpgradePass'); }
+    },
+
+    // The GainGemsQuest steering the gem grind: the active quest line's
+    // current quest AND the random list, highest completion ratio first
+    // (ties → most remaining) — the berry-selection pattern. Null when
+    // gems are locked (gainGems no-ops without the Gem Case) or no gem
+    // quest is in progress: the default grind keeps its bestRoute.
+    activeGainGemsQuest() {
+        let gems;
+        try { gems = App.game.gems; } catch (e) { return null; }
+        try { if (!gems.canAccess || !gems.canAccess()) return null; } catch (e) { return null; }
+        let bestQ = null, bestRatio = -1, bestRemaining = -1;
+        const consider = (q) => {
+            try {
+                if (!q || q.constructor.name !== 'GainGemsQuest') return;
+                if (typeof q.inProgress !== 'function' || !q.inProgress()) return;
+                const init = q.initial ? q.initial() : null;
+                const done = init === null ? 0 : Math.max(0, (q.focus ? q.focus() : 0) - init);
+                const remaining = Math.max(0, (q.amount || 0) - done);
+                const ratio = q.amount > 0 ? done / q.amount : 1;
+                if (ratio > bestRatio || (ratio === bestRatio && remaining > bestRemaining)) {
+                    bestQ = q; bestRatio = ratio; bestRemaining = remaining;
+                }
+            } catch (e) { /* per-quest */ }
+        };
+        try {
+            const lines = (App.game.quests.questLines && App.game.quests.questLines()) || [];
+            for (const ql of lines) {
+                if (!this.isActiveQuestLine(ql)) continue;
+                consider(ql.curQuestObject());
+                break;
+            }
+        } catch (e) { /* ignore */ }
+        for (const q of (this.c.quests || [])) consider(q);
+        return bestQ;
+    },
+
+    // Cumulative progress of a gain-gems quest: done = focus() - initial()
+    // (the same pattern the berry and ball quests use).
+    gainGemsProgress(q) {
+        try {
+            const init = q.initial ? q.initial() : null;
+            const done = init === null ? 0 : Math.max(0, (q.focus ? q.focus() : 0) - init);
+            return { done, amount: q.amount || 0 };
+        } catch (e) { return { done: 0, amount: 0 }; }
+    },
+
+    // PokemonType name for a numeric type (guard: the enum may not be a
+    // global in every build).
+    gemTypeName(t) {
+        try {
+            if (typeof PokemonType !== 'undefined' && PokemonType[t]) return PokemonType[t];
+        } catch (e) { /* ignore */ }
+        return `Type ${t}`;
+    },
+
+    // TypeEffectiveness name ("NotVery" -> "not very", currencyLabel's
+    // style).
+    gemEffectName(e) {
+        try {
+            const n = GameConstants.TypeEffectiveness[e];
+            if (n) return n.replace(/([A-Z])/g, ' $1').toLowerCase().trim();
+        } catch (e) { /* ignore */ }
+        return `effect ${e}`;
+    },
+
+    gemNTypes(gems) {
+        try { return (gems && gems.constructor && gems.constructor.nTypes) || 18; } catch (e) { return 18; }
+    },
+
+    // Overlay state + a Log Book entry when the gem diagnostic CHANGES
+    // (the same change-triggered throttle as the mine/farm/shop notes).
+    setGemDiag(diag) {
+        this.gemDiag = diag;
+        if (diag === this.lastGemDiag) return;
+        this.lastGemDiag = diag;
+        const now = Date.now();
+        if (!this.lastGemDiagAt || now - this.lastGemDiagAt >= 5 * GameConstants.MINUTE) {
+            this.lastGemDiagAt = now;
+            this.logAction(`Gems: ${diag}`);
+        }
+    },
+
     // The game skips the capture throw entirely when the matched catch
     // filter's ball is None (the default for already-caught Pokémon: no
     // re-captures → no tokens, no capture-quest progress). Point every
@@ -3917,6 +4230,7 @@ const GameplayBot = {
         } catch (e) { /* ignore */ }
         if (this.dexHoldHint) goalText += `  · ${this.dexHoldHint}`;
         if (this.shopMonDiag) goalText += `  · shop: ${this.shopMonDiag}`;
+        if (this.gemDiag) goalText += `  · gems: ${this.gemDiag}`;
         if (this.noProgressFor >= 60 && this.goal && this.goal.type !== 'wait') {
             goalText += `  ⏸ ${this.noProgressFor}s no progress`;
         }
