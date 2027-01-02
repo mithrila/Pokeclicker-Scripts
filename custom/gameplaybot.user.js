@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.8.4
+// @version       0.8.5
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -197,7 +197,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.8.4';
+const GAMEPLAYBOT_VERSION = '0.8.5';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -776,11 +776,19 @@ const GameplayBot = {
                         disc = m ? m.timeUntilDiscovery : 0;
                         typeName = (UndergroundController.getMineConfig(ug.autoSearchMineType).displayName) || '';
                     } catch (e) { /* ignore */ }
+                    // Tool use counts prove the whole rotation is alive
+                    // (chisel/hammer/bomb) — "running" alone can't show
+                    // a mine that stopped swinging tools.
+                    let toolLine = '';
+                    try {
+                        const used = App.game.statistics.undergroundToolsUsed;
+                        toolLine = ` · ${used[0]()}C/${used[1]()}H/${used[2]()}B`;
+                    } catch (e) { /* ignore */ }
                     // timeUntilDiscovery ticks in SECONDS (Game.update
                     // passes TICK_TIME / SECOND).
                     diag = disc > 0
                         ? `discovering a layer${typeName ? ` (${typeName})` : ''} — ${Math.max(1, Math.ceil(disc / 60))}m left`
-                        : `running — ${layers < 0 ? '?' : layers} layer${layers === 1 ? '' : 's'} mined${typeName ? ` (${typeName})` : ''}`;
+                        : `running — ${layers < 0 ? '?' : layers} layer${layers === 1 ? '' : 's'} mined${typeName ? ` (${typeName})` : ''}${toolLine}`;
                 }
             }
         }

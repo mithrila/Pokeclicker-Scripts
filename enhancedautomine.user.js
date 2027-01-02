@@ -5,7 +5,7 @@
 // @description   Automatically mines the Underground with Bombs and the Chisel. Discharges a full battery and can sell diamond and gem treasures.
 // @copyright     https://github.com/Ephenia
 // @license       GPL-3.0 License
-// @version       3.0.1
+// @version       3.0.2
 
 // @homepageURL   https://github.com/Ephenia/Pokeclicker-Scripts/
 // @supportURL    https://github.com/Ephenia/Pokeclicker-Scripts/issues
@@ -88,23 +88,33 @@ function doAutoMine() {
 
     const tools = underground.tools;
     const bomb = tools.getTool(UndergroundToolType.Bomb);
+    const hammer = tools.getTool(UndergroundToolType.Hammer);
     const chisel = tools.getTool(UndergroundToolType.Chisel);
 
     if (Mine.hiddenItemsIDSet(mine).size > 0 && bomb?.canUseTool()) {
-        // Buried treasures: clear tiles fast with the bomb. Destroyed
-        // items still count toward the layer, so this is the fastest
-        // search-while-clearing tool.
+        // Buried treasures: the bomb clears 10 tiles x 2 layers per use —
+        // the fastest search-while-clearing tool. Destroyed items still
+        // count toward the layer.
         tools.useTool(UndergroundToolType.Bomb, 0, 0);
-    } else if (chisel?.canUseTool()) {
+    } else {
         // The bomb costs 0.18 durability per use and regens slowly at
-        // low Underground levels — between bombs the chisel (0.02 per
-        // use) keeps the mine moving instead of idling for minutes.
-        // Finish partially-found treasures first (the chisel never
-        // destroys, so they yield the item itself), otherwise break a
-        // random unbroken tile to keep searching for buried ones.
-        const tile = findChiselTile(mine) || findRandomUnbrokenTile(mine);
-        if (tile) {
-            tools.useTool(UndergroundToolType.Chisel, tile.x, tile.y);
+        // low Underground levels — between bombs the other tools keep
+        // the mine moving instead of idling for minutes:
+        //   - partially-found treasures: the chisel finishes them (2
+        //     layers per hit, never destroys → yields the item + XP);
+        //   - everything else: the hammer's 3x3 grid (1 layer x 9 tiles,
+        //     0.06/use — the most durability-efficient tool) exposes
+        //     buried treasures; the chisel's single tile is the fallback.
+        const partialTile = findChiselTile(mine);
+        const target = partialTile || findRandomUnbrokenTile(mine);
+        if (target) {
+            if (partialTile && chisel?.canUseTool()) {
+                tools.useTool(UndergroundToolType.Chisel, target.x, target.y);
+            } else if (hammer?.canUseTool()) {
+                tools.useTool(UndergroundToolType.Hammer, target.x, target.y);
+            } else if (chisel?.canUseTool()) {
+                tools.useTool(UndergroundToolType.Chisel, target.x, target.y);
+            }
         }
     }
 
