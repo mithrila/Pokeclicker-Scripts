@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.9.0
+// @version       0.10.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -129,6 +129,15 @@
  *                      other quest-point purchase (egg refills, evolution
  *                      stones) HOLDS its QP, so the 5000 can actually be
  *                      reached instead of sipped away 1000 at a time.
+ *                      Shop Pokémon (v0.10.0) are SAVED FOR: the bot
+ *                      targets the cheapest money/QP shop Pokémon it
+ *                      doesn't own yet (Deoxys (Clone) 100 QP → … →
+ *                      Magikarp 50k money), reserves its price against
+ *                      every same-currency spender (ball restock, quest
+ *                      balls, Oak level-ups, egg/stone holds), and buys
+ *                      it the moment the wallet covers it — the target
+ *                      is the only unconstrained claimant, so savings
+ *                      always complete first.
  *    5. Navigation   : moveToRoute / moveToTown / travelToNextRegion.
  *    6. Activities   : P2 — orchestrate the EXISTING activity scripts the
  *                      same way EAC/AQC are orchestrated (the bot's setting
@@ -205,7 +214,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.9.0';
+const GAMEPLAYBOT_VERSION = '0.10.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -217,6 +226,7 @@ const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     doDungeons: true,      // run dungeons for tokens/loot/EVs
     dungeonInterval: 180,  // seconds between optional dungeon runs
     doShopping: true,      // auto-buy balls (Poké + Great) and shop items
+    doShopPokemon: true,   // save for + buy shop Pokémon (auto, cheapest first)
     doKeyItems: true,      // auto-buy key items with quest points
     doTempBattles: true,   // challenge trainer battles (rival Gary & co.)
     doCatchFilters: true,  // give every catch filter a ball (no wasted kills)
@@ -245,6 +255,7 @@ const GAMEPLAYBOT_SETTING_DEFS = [
     { key: 'doDungeons',      label: 'Run dungeons',                      type: 'bool' },
     { key: 'dungeonInterval', label: 'Dungeon interval (seconds)',        type: 'number', min: 30,   max: 3600,  step: 30 },
     { key: 'doShopping',      label: 'Auto-shop Poké Balls',              type: 'bool' },
+    { key: 'doShopPokemon',   label: 'Save for & buy shop Pokémon (auto)', type: 'bool' },
     { key: 'doKeyItems',      label: 'Auto-buy key items (quest points)', type: 'bool' },
     { key: 'doTempBattles',   label: 'Challenge trainer battles',         type: 'bool' },
     { key: 'doCatchFilters',  label: 'Manage catch filters (balls)',      type: 'bool' },
@@ -299,6 +310,12 @@ const GAMEPLAYBOT_ACTIVITIES = [
 // milestone — and the release window lets quests/hunts/dens claim the bot
 // between batches instead of an endless free-restart loop.
 const GAMEPLAYBOT_GYM_REPEAT_BATCH = 10;
+
+// Ball stock below which the baseline restock IGNORES the shop-Pokémon
+// savings reserve: a stalled capture engine starves money, tokens and
+// the dex, so a floor of cheap insurance balls (100 × 100 money) wins
+// over the pending target.
+const GAMEPLAYBOT_BALL_URGENT = 100;
 
 // How many of each needed egg item to keep in stock. The hatchery consumes an
 // egg per placement; the bot re-tops between ticks, so a small buffer keeps the
@@ -367,6 +384,10 @@ const GameplayBot = {
     farmDiag: null,           // live farm diagnostic (status overlay)
     lastFarmDiag: null,       // last LOGGED farm diagnostic (change-triggered)
     lastFarmDiagAt: 0,
+    shopMonDiag: null,        // live shop-Pokémon saving diagnostic (goal line)
+    lastShopMonDiag: null,    // last LOGGED shop-Pokémon diagnostic
+    lastShopMonDiagAt: 0,
+    shopMonDoneLogged: false, // "every shop Pokémon is owned" logged once
     depsRetryAt: 0,
     restartPending: false,
 
@@ -2139,6 +2160,18 @@ const GameplayBot = {
                         } catch (e) { /* per-item */ }
                         continue;
                     }
+                    // The shop-Pokémon savings reserve: an Oak level-up
+                    // also waits for the pending target's price in the
+                    // level-up currency (Pokémon always wins). The goal
+                    // line names the saving, so the hold needs no note
+                    // of its own.
+                    try {
+                        const cost = item.calculateCost();
+                        if (cost && !App.game.wallet.hasAmount(
+                            new Amount(cost.amount + this.shopMonReserve(cost.currency), cost.currency))) {
+                            continue;
+                        }
+                    } catch (e) { /* per-item */ }
                     const lv = item.level || 0;
                     try { item.buy(); } catch (e) { /* ignore */ }
                     if ((item.level || 0) > lv) this.logAction(`Leveled ${this.oakItemName(i)} to ${item.level}`);
@@ -2707,13 +2740,15 @@ const GameplayBot = {
             if (owned >= GAMEPLAYBOT_EGG_BUFFER) continue;
             try {
                 const want = GAMEPLAYBOT_EGG_BUFFER - owned;
-                // The kit reservation: an egg refill is affordable at 1000
-                // QP while the kit needs 5000 — buying eggs every time the
-                // wallet passes them starved the kit (and the Underground)
-                // indefinitely. Hold instead; buyKeyItems lifts the hold
-                // the same tick the wallet reaches 5000.
-                if (this.kitPending()) {
-                    return `${want} × ${item.displayName || eggName} on hold — the Explorer Kit (5000 quest points) comes first`;
+                // The QP reservation: an egg refill is affordable at 1000
+                // QP while the kit needs 5000 (or a shop-Pokémon target
+                // is saving) — buying eggs every time the wallet passes
+                // them starves the claim they precede. Hold instead;
+                // buyKeyItems (or buying the target) lifts the hold the
+                // same tick the wallet covers it.
+                const hold = this.qpHoldReason();
+                if (hold) {
+                    return `${want} × ${item.displayName || eggName} on hold — ${hold}`;
                 }
                 const cost = new Amount(item.totalPrice(want), item.currency);
                 if (!App.game.wallet.hasAmount(cost)) {
@@ -2807,10 +2842,12 @@ const GameplayBot = {
                 if (typeof item.isAvailable === 'function' && !item.isAvailable()) {
                     return `${name} needs a ${stoneLabel} — no shop stocks it here yet`;
                 }
-                // Kit reservation (see dexEggPass): a 2.5k-QP stone must
-                // not outbid the 5k-QP kit for the shared quest-point purse.
-                if (this.kitPending()) {
-                    return `${name} needs a ${stoneLabel} — quest points are held for the Explorer Kit first`;
+                // QP reservation (see dexEggPass): a 2.5k-QP stone must
+                // not outbid the 5k-QP kit (or a saving shop-Pokémon
+                // target) for the shared quest-point purse.
+                const hold = this.qpHoldReason();
+                if (hold) {
+                    return `${name} needs a ${stoneLabel} — ${hold}`;
                 }
                 if (!App.game.wallet.hasAmount(new Amount(item.totalPrice(1), item.currency))) {
                     return `${name} needs a ${stoneLabel} — ${this.fmt(item.totalPrice(1))} ${this.currencyLabel(item.currency)}, wallet holds ${this.fmt(this.walletFor(item.currency))}`;
@@ -3477,6 +3514,13 @@ const GameplayBot = {
     /* ===================================================== shopping ====== */
 
     maybeShop() {
+        // Key items keep top QP priority (the Explorer Kit is never
+        // blocked by a shop-Pokémon target), then the savings pass buys
+        // its target at the earliest moment of the tick, and the ball
+        // spenders run on what's left — each respecting the pending
+        // target's reserve (shopMonSpendable).
+        if (this.settings.doKeyItems) this.buyKeyItems();
+        this.shopPokemonPass();
         // The Poké Ball baseline (100 money) — catching drives attack,
         // tokens, EVs, the dex and quests, and the rotation throws these
         // by default. Premium balls are QUEST-driven only (buyQuestBalls):
@@ -3484,13 +3528,15 @@ const GameplayBot = {
         // Item levels (50k) and the stone/egg QP economy both need, and a
         // reward Master Ball is too precious to spend on routine captures.
         this.buyBall(GameConstants.Pokeball.Pokeball, ItemList.Pokeball, this.settings.ballKeep, this.settings.ballBatch);
-        if (this.settings.doKeyItems) this.buyKeyItems();
         this.buyQuestBalls();
         if (this.settings.doCatchFilters) this.manageCatchFilters();
     },
 
     // Item.buy is all-or-nothing, so halve the wanted amount until the wallet
     // covers it (keeps early-game shopping working with little money).
+    // Shop-Pokémon savings: the budget is normally the SURPLUS (wallet −
+    // the pending target's price in this currency), but a critically low
+    // stock ignores the reserve — see GAMEPLAYBOT_BALL_URGENT.
     buyBall(ballType, item, keep, batch) {
         if (!item) return;
         let count;
@@ -3498,7 +3544,10 @@ const GameplayBot = {
         if (count >= keep) return;
         let want = Math.min(batch, keep - count);
         try {
-            while (want > 0 && !App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) {
+            const budget = count < GAMEPLAYBOT_BALL_URGENT
+                ? this.walletAmount(item.currency)
+                : this.shopMonSpendable(item.currency);
+            while (want > 0 && budget < item.totalPrice(want)) {
                 want = Math.floor(want / 2);
             }
             if (want > 0) item.buy(want);
@@ -3572,7 +3621,11 @@ const GameplayBot = {
                 const remaining = Math.max(0, q.amount - bought);
                 if (remaining <= 0) continue;
                 let want = Math.min(this.settings.ballBatch, remaining);
-                while (want > 0 && !App.game.wallet.hasAmount(new Amount(item.totalPrice(want), item.currency))) {
+                // Shop-Pokémon savings: the quest's ball runs on the
+                // surplus (wallet − the pending target's reserve) —
+                // quests are cumulative and patient, the target isn't.
+                const budget = this.shopMonSpendable(item.currency);
+                while (want > 0 && budget < item.totalPrice(want)) {
                     want = Math.floor(want / 2);
                 }
                 if (want > 0) {
@@ -3580,6 +3633,139 @@ const GameplayBot = {
                     this.logAction(`Buying ${want.toLocaleString('en-US')} ${item.displayName || item.name} for the quest`);
                 }
             } catch (e) { this.logError(e, 'buyQuestBalls'); }
+        }
+    },
+
+    /* ============================================ shop Pokémon savings === */
+
+    // Live wallet amount for a currency (walletFor reads the one-tick-old
+    // state cache; the shopping passes need the current numbers).
+    walletAmount(currency) {
+        try {
+            const w = App.game.wallet.currencies[currency];
+            return w ? w() : 0;
+        } catch (e) { return 0; }
+    },
+
+    // The shop-Pokémon target (v0.10.0): the CHEAPEST available,
+    // not-yet-owned PokemonItem priced in money or quest points —
+    // Deoxys (Clone) / Magikarp Brown Stripes (100 QP) → the 1k–5k QP
+    // Celadon/One-Island line → Magikarp (50k money). Location is no
+    // object (Item.buy has no town check — the key-items precedent)
+    // and an early out-of-region purchase feeds the dex just the same.
+    // One target at a time: buying it releases the reserve and the next
+    // tick picks the next. Excluded: unpriced Pinkan forms (berry
+    // deals), exotic currencies (backlog), owned Pokémon.
+    shopMonCandidates() {
+        const out = [];
+        let items;
+        try { items = Object.values(ItemList); } catch (e) { return out; }
+        try {
+            const money = GameConstants.Currency.money;
+            const qp = GameConstants.Currency.questPoint;
+            for (const item of items) {
+                try {
+                    if (!item || item.constructor.name !== 'PokemonItem') continue;
+                    if (!isFinite(item.basePrice)) continue;
+                    if (item.currency !== money && item.currency !== qp) continue;
+                    if (typeof item.isAvailable === 'function' && !item.isAvailable()) continue;
+                    if (App.game.party.alreadyCaughtPokemonByName(item.type)) continue;
+                    out.push(item);
+                } catch (e) { /* per-item */ }
+            }
+        } catch (e) { this.logError(e, 'shopMonCandidates'); }
+        // Cheapest first (ties keep ItemList order — a stable sort).
+        // Cross-currency numeric order is a heuristic: cheap QP wins
+        // come before the money savings run, which is the fun order.
+        out.sort((a, b) => a.basePrice - b.basePrice);
+        return out;
+    },
+
+    shopMonTarget() {
+        const c = this.shopMonCandidates();
+        return c.length ? c[0] : null;
+    },
+
+    // The pending target's price in a given currency (0 when no target
+    // uses that currency). It's a RESERVE: every same-currency spender
+    // runs on wallet − reserve, so the target — the only unconstrained
+    // claimant — always completes first.
+    shopMonReserve(currency) {
+        if (!this.settings.doShopPokemon) return 0;
+        try {
+            const t = this.shopMonTarget();
+            if (!t || t.currency !== currency) return 0;
+            return t.totalPrice(1);
+        } catch (e) { return 0; }
+    },
+
+    // What the NON-target spenders may use in a currency right now.
+    shopMonSpendable(currency) {
+        return Math.max(0, this.walletAmount(currency) - this.shopMonReserve(currency));
+    },
+
+    // The egg/stone pipeline's hold (see dexEggPass / buyStone): the Kit
+    // first, then a pending QP shop-Pokémon target — a 1000-QP egg
+    // refill every time the wallet passes it starves the claim it
+    // precedes, the same way it starved the kit. Returns the Log Book
+    // reason or null.
+    qpHoldReason() {
+        if (this.kitPending()) return 'the Explorer Kit (5000 quest points) comes first';
+        if (this.settings.doShopPokemon) {
+            try {
+                const t = this.shopMonTarget();
+                if (t && t.currency === GameConstants.Currency.questPoint) {
+                    return `the shop Pokémon target (${t.displayName || t.name}) comes first`;
+                }
+            } catch (e) { /* ignore */ }
+        }
+        return null;
+    },
+
+    // The shop-Pokémon savings pass (v0.10.0): pick the cheapest
+    // available, not-yet-owned money/QP shop Pokémon; buy it the moment
+    // the wallet covers it; otherwise report the saving. Buying ONE
+    // adds it to the party (a dex entry) and — while it has Pokérus —
+    // 1000 effort points, so each is bought once (EV top-up and shiny
+    // hunts are backlog). The target's price reserves its currency for
+    // the whole tick's spending (see shopMonReserve).
+    shopPokemonPass() {
+        if (!this.settings.doShopPokemon) { this.setShopMonDiag(null); return; }
+        let target;
+        try { target = this.shopMonTarget(); } catch (e) { this.logError(e, 'shopPokemonPass'); }
+        if (!target) {
+            if (!this.shopMonDoneLogged) {
+                this.shopMonDoneLogged = true;
+                this.logAction('Shop: every shop Pokémon is owned');
+            }
+            this.setShopMonDiag(null);
+            return;
+        }
+        const label = target.displayName || target.name;
+        try {
+            const price = target.totalPrice(1);
+            if (App.game.wallet.hasAmount(new Amount(price, target.currency))) {
+                target.buy(1);
+                this.logAction(`Bought ${label} — added to the party`);
+                this.notify('success', 'Shop Pokémon', `Bought <b>${label}</b> from the shop — it joins the party.`);
+                return;
+            }
+            const cur = target.currency === GameConstants.Currency.money ? '$' : 'QP';
+            this.setShopMonDiag(`saving ${label} ${this.fmt(this.walletAmount(target.currency))}/${this.fmt(price)} ${cur}`);
+        } catch (e) { this.logError(e, 'shopPokemonPass'); }
+    },
+
+    // Overlay state + a Log Book entry when the shop-Pokémon saving state
+    // CHANGES (throttled like the mine's and the farm's — a persistent
+    // goal should not spam the stream).
+    setShopMonDiag(diag) {
+        this.shopMonDiag = diag;
+        if (diag === this.lastShopMonDiag) return;
+        this.lastShopMonDiag = diag;
+        const now = Date.now();
+        if (!this.lastShopMonDiagAt || now - this.lastShopMonDiagAt >= 5 * GameConstants.MINUTE) {
+            this.lastShopMonDiagAt = now;
+            this.logAction(`Shop: ${diag}`);
         }
     },
 
@@ -3730,6 +3916,7 @@ const GameplayBot = {
             }
         } catch (e) { /* ignore */ }
         if (this.dexHoldHint) goalText += `  · ${this.dexHoldHint}`;
+        if (this.shopMonDiag) goalText += `  · shop: ${this.shopMonDiag}`;
         if (this.noProgressFor >= 60 && this.goal && this.goal.type !== 'wait') {
             goalText += `  ⏸ ${this.noProgressFor}s no progress`;
         }
