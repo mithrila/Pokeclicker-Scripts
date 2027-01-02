@@ -5,7 +5,7 @@
 // @description   A "brain over arms" orchestrator that plays the game end-to-end: interprets quests, drives progression (routes, gyms, dungeons, regions), shops for resources, orchestrates the activity scripts (farm, mine, hatchery, frontier, safari, Pokérus), and delegates execution to the existing Ephenia scripts.
 // @copyright     https://github.com/mithrila/Pokeclicker-Scripts
 // @license       GPL-3.0 License
-// @version       0.8.5
+// @version       0.9.0
 //
 // @homepageURL   https://github.com/mithrila/Pokeclicker-Scripts/
 // @supportURL    https://github.com/mithrila/Pokeclicker-Scripts/issues
@@ -150,8 +150,16 @@
  *                      Chaos Cavern (the always-instant-discovery type)
  *                      once per session, and reports why the mine is
  *                      idle (no kit / not injected / paused /
- *                      discovering / running with N layers). Flags
- *                      and toggles are ALSO pre-synced at the bot's own
+ *                      discovering / running with N layers). The farm
+ *                      gets a decision pass of its own (v0.9.0): berry
+ *                      selection follows the active HarvestBerriesQuest
+ *                      (the soonest-to-finish one wins; otherwise Cheri,
+ *                      the best-rate berry), every affordable plot is
+ *                      unlocked cheapest-Farm-Point-first (1 → 25 plots
+ *                      is the farm's biggest lever), and wanderers on
+ *                      ripe plots are caught — free Farm Points, tokens,
+ *                      EVs and dex entries, and a shiny plants a Starf.
+ *                      Flags and toggles are ALSO pre-synced at the bot's own
  *                      injection time, so scripts the desktop processes
  *                      after the bot start in the same launch; the overlay
  *                      marks pending ones ↻ (flag set, restart pending).
@@ -197,7 +205,7 @@
 
 /* ------------------------------------------------------------------ defaults */
 
-const GAMEPLAYBOT_VERSION = '0.8.5';
+const GAMEPLAYBOT_VERSION = '0.9.0';
 
 const GAMEPLAYBOT_SETTINGS_DEFAULTS = {
     tickRate: 1000,        // ms between decision ticks
@@ -262,7 +270,9 @@ const GAMEPLAYBOT_SETTING_DEFS = [
 // manual button changes survive the session, and the bot re-syncs after
 // a restart. `defaults` seed a value only when absent — never fighting
 // the user's pick (autoPlantSelected: BerryType index, 0 = Cheri, the
-// game's default berry).
+// game's default berry). Since v0.9.0 farmPass MANAGES autoPlantSelected
+// actively (the harvest quest's berry, else Cheri) — the seed only
+// covers the window before the first farm pass.
 const GAMEPLAYBOT_ACTIVITIES = [
     { key: 'doFarm',         script: 'simpleautofarmer',     label: 'Farm',
         // SAF's autoFarmTick runs REPLANT *instead of* plant/harvest — the
@@ -354,6 +364,9 @@ const GameplayBot = {
     lastMineDiag: null,       // last LOGGED mine diagnostic (change-triggered)
     lastMineDiagAt: 0,
     mineTypeApplied: false,   // autoSearchMineType synced to Chaos Cavern this session?
+    farmDiag: null,           // live farm diagnostic (status overlay)
+    lastFarmDiag: null,       // last LOGGED farm diagnostic (change-triggered)
+    lastFarmDiagAt: 0,
     depsRetryAt: 0,
     restartPending: false,
 
@@ -499,6 +512,12 @@ const GameplayBot = {
             // toggle is read at script LOAD time — a bot-written toggle
             // lands after that) and report why the mine is idle.
             this.minePass();
+
+            // Farm decisions: the planted berry follows the active harvest
+            // quests, affordable plots get unlocked, wanderers get caught.
+            // Time-based machinery — runs every tick regardless of the
+            // blimp's readiness or the current goal.
+            this.farmPass();
 
             // Pokédex supply passes: keep the hatchery stocked with eggs and
             // fire available evolution stones while the regional dex is
@@ -806,6 +825,172 @@ const GameplayBot = {
         if (!this.lastMineDiagAt || now - this.lastMineDiagAt >= 5 * GameConstants.MINUTE) {
             this.lastMineDiagAt = now;
             this.logAction(`Mine: ${diag}`);
+        }
+    },
+
+    /* ====================================================== farming ====== */
+
+    // The farm's decision pass (v0.9.0). SAF stays the arms (plant /
+    // harvest every second — the bot syncs those toggles); the bot decides
+    // WHAT the farm works on:
+    //   1. Berry selection follows the active HarvestBerriesQuest — the
+    //      soonest-to-finish quest wins (it frees a quest slot), tie → the
+    //      quest with the most work left; no quest → Cheri, the best-rate
+    //      berry (≈0.167 FP/s and the cheapest plot unlocks). The choice
+    //      is written to FarmController.selectedBerry (SAF reads it every
+    //      tick) AND to autoPlantSelected (SAF's load-time source), so it
+    //      survives a restart.
+    //   2. Every affordable plot is unlocked, cheapest Farm Point cost
+    //      first — 1 → 25 plots is the farm's biggest lever. The berry
+    //      stock spent on plots never hurts a quest: harvest quests count
+    //      CUMULATIVE harvests, not inventory.
+    //   3. Wanderers on ripe plots are caught — free Farm Points, dungeon
+    //      tokens, EVs and dex entries; a shiny plants a Starf. The
+    //      rotation ball stock covers the throws.
+    // Mulch and farmhands are deliberately deferred (P3 backlog).
+    farmPass() {
+        if (!this.settings.doFarm) { this.setFarmDiag(null); return; }
+        const farming = App.game.farming;
+        if (!farming || !farming.canAccess()) {
+            this.setFarmDiag('locked — needs the Wailmer Pail (clear Route 6)');
+            return;
+        }
+        const plots = farming.plotList || [];
+
+        // 1. Berry selection -------------------------------------------------
+        let desired = 0; // Cheri — the default berry
+        let questNote = null;
+        try {
+            const candidates = (this.c.quests || []).slice();
+            // The active quest line's CURRENT quest counts too — its harvest
+            // steps (e.g. "Harvest 129 Oran Berries") live outside the
+            // random list, and a line asking for Oran needs Oran planted
+            // just like a list quest does.
+            try {
+                const lines = (App.game.quests.questLines && App.game.quests.questLines()) || [];
+                for (const ql of lines) {
+                    if (!this.isActiveQuestLine(ql)) continue;
+                    const q = ql.curQuestObject();
+                    if (q) candidates.push(q);
+                    break;
+                }
+            } catch (e) { /* ignore */ }
+            let bestQ = null;
+            let bestRatio = -1;
+            let bestRemaining = -1;
+            for (const q of candidates) {
+                if (!q || q.constructor.name !== 'HarvestBerriesQuest') continue;
+                if (typeof q.inProgress !== 'function' || !q.inProgress()) continue;
+                // Cumulative-progress pattern (same as buyQuestBalls):
+                // done = focus() - initial(); initial is set when the
+                // quest begins.
+                const init = q.initial ? q.initial() : null;
+                const done = init === null ? 0 : Math.max(0, (q.focus ? q.focus() : 0) - init);
+                const remaining = Math.max(0, (q.amount || 0) - done);
+                const ratio = q.amount > 0 ? done / q.amount : 1;
+                if (ratio > bestRatio || (ratio === bestRatio && remaining > bestRemaining)) {
+                    bestQ = q; bestRatio = ratio; bestRemaining = remaining;
+                }
+            }
+            if (bestQ && bestQ.berryType !== undefined) {
+                desired = bestQ.berryType;
+                questNote = this.berryName(desired);
+            }
+        } catch (e) { this.logError(e, 'farmPass:berry'); }
+        try {
+            if (FarmController.selectedBerry() !== desired) {
+                FarmController.selectedBerry(desired);
+                localStorage.setItem('autoPlantSelected', String(desired));
+                this.logAction(questNote
+                    ? `Farm: harvest quest active — planting ${questNote}`
+                    : `Farm: no harvest quest — planting ${this.berryName(desired)}`);
+            }
+        } catch (e) { this.logError(e, 'farmPass:berry'); }
+
+        // 2. Plot unlocking ---------------------------------------------------
+        try {
+            const affordable = [];
+            for (let i = 0; i < plots.length; i++) {
+                try {
+                    if (plots[i].isUnlocked || !farming.canBuyPlot(i)) continue;
+                    affordable.push(i);
+                } catch (e) { /* per-plot */ }
+            }
+            affordable.sort((a, b) => farming.plotFPCost(a) - farming.plotFPCost(b));
+            for (const i of affordable) {
+                try {
+                    if (!farming.canBuyPlot(i)) continue; // the wallet moved on
+                    const fp = farming.plotFPCost(i);
+                    const bc = farming.plotBerryCost(i);
+                    farming.unlockPlot(i);
+                    this.logAction(`Farm: unlocked plot ${i + 1}/${plots.length} — ${this.fmt(fp)} FP + ${bc.amount} ${this.berryName(bc.type)}`);
+                } catch (e) { /* per-plot */ }
+            }
+        } catch (e) { this.logError(e, 'farmPass:plots'); }
+
+        // 3. Wanderer catching ------------------------------------------------
+        let wandering = 0;
+        try {
+            for (const plot of plots) {
+                try {
+                    if (!plot.wanderer || plot.wanderer.fleeing()) continue;
+                    wandering++;
+                    if (!plot.canCatchWanderer()) continue; // already being caught
+                    const w = plot.wanderer;
+                    let isNew = false;
+                    try { isNew = !App.game.party.alreadyCaughtPokemonByName(w.name); } catch (e) { /* ignore */ }
+                    // Shiny and first-catch-of-species are worth a log line;
+                    // routine duplicates stay silent (the game logs escapes).
+                    if (w.shiny || isNew) {
+                        this.logAction(`Farm: ${w.shiny ? 'shiny ' : ''}wanderer ${w.name} — throwing a ball`);
+                    }
+                    farming.handleWanderer(plot);
+                } catch (e) { /* per-plot */ }
+            }
+        } catch (e) { this.logError(e, 'farmPass:wanderers'); }
+
+        // 4. Diagnostic --------------------------------------------------------
+        let unlocked = 0;
+        let fp = 0;
+        let idle = false;
+        let selName = '?';
+        try {
+            unlocked = plots.filter((p) => p.isUnlocked).length;
+            fp = App.game.wallet.currencies[GameConstants.Currency.farmPoint]();
+            const sel = FarmController.selectedBerry();
+            selName = this.berryName(sel);
+            const stock = farming.berryInventory[sel] ? farming.berryInventory[sel]() : 0;
+            idle = stock <= 0 && plots.every((p) => !p.isUnlocked || p.isEmpty());
+        } catch (e) { /* ignore */ }
+        let diag = `${unlocked}/${plots.length} plots · planting ${selName}`;
+        if (fp) diag += ` · ${this.fmt(fp)} FP`;
+        if (wandering > 0) diag += ` · ${wandering} wanderer${wandering === 1 ? '' : 's'}`;
+        if (idle) diag += ' · idle — no berries (route battles drop them)';
+        this.setFarmDiag(diag);
+    },
+
+    // BerryType name with a fallback (the enum is a bundle global, but a
+    // defensive read keeps a missing global from killing the pass).
+    berryName(berry) {
+        try {
+            if (typeof BerryType !== 'undefined' && BerryType[berry] !== undefined) {
+                return BerryType[berry];
+            }
+        } catch (e) { /* ignore */ }
+        return `Berry #${berry}`;
+    },
+
+    // Overlay state + a Log Book entry when the farm diagnostic CHANGES
+    // (throttled like the mine's — a persistent state should not spam
+    // the stream).
+    setFarmDiag(diag) {
+        this.farmDiag = diag;
+        if (diag === this.lastFarmDiag) return;
+        this.lastFarmDiag = diag;
+        const now = Date.now();
+        if (!this.lastFarmDiagAt || now - this.lastFarmDiagAt >= 5 * GameConstants.MINUTE) {
+            this.lastFarmDiagAt = now;
+            this.logAction(`Farm: ${diag}`);
         }
     },
 
@@ -3586,9 +3771,12 @@ const GameplayBot = {
                 .map((a) => {
                     if (localStorage.getItem(a.script) !== 'true') return `${a.label} ·`;
                     let s = `${a.label} ${this.activityLoaded(a.script) ? '✓' : (App.isUsingClient ? '↻' : '·')}`;
-                    // The mine carries its live diagnostic — "Mine ✓"
-                    // alone can't tell an idle mine from a mining one.
+                    // The mine and the farm carry their live diagnostics —
+                    // "Mine ✓" alone can't tell an idle mine from a mining
+                    // one, and "Farm ✓" can't tell a stalled farm from a
+                    // progressing one.
                     if (a.script === 'enhancedautomine' && this.mineDiag) s += ` (${this.mineDiag})`;
+                    if (a.script === 'simpleautofarmer' && this.farmDiag) s += ` (${this.farmDiag})`;
                     return s;
                 })
                 .join(' · '));
